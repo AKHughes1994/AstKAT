@@ -27,10 +27,10 @@ from astropy.io import fits
 from scipy.spatial import ConvexHull
 
 try:
-    from .utils import msg, title, load_system_resources, DEFAULT_SEED
+    from .utils import msg, title, load_system_resources, DEFAULT_SEED, epoch_image_paths
     from .plot import common_beam_figure
 except ImportError:
-    from utils import msg, title, load_system_resources, DEFAULT_SEED
+    from utils import msg, title, load_system_resources, DEFAULT_SEED, epoch_image_paths
     from plot import common_beam_figure
 
 
@@ -348,9 +348,8 @@ class WelzlEllipse:
 # ============================================================================
 
 def find_epoch_images(image_dir, project_name):
-    """Epoch images in image_dir, sorted by name (time order), excluding the stacked image."""
-    stacked_name = f'{project_name}_stacked.fits'
-    images = sorted(str(p) for p in Path(image_dir).glob('*.fits') if p.name != stacked_name)
+    """Epoch images in image_dir, sorted by name (time order): utils.epoch_image_paths, the stacked image left out."""
+    images = [str(p) for p in epoch_image_paths(image_dir, f'{project_name}_stacked.fits')]
     if not images:
         raise FileNotFoundError(f"No FITS images found in {image_dir}")
     msg(f"Found {len(images)} images in {image_dir}")

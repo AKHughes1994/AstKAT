@@ -21,13 +21,13 @@ import yaml
 
 try:
     from .utils import msg, title, get_system_resources, DEFAULT_SEED, SIMULATION_TRUTH_FILE, \
-        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS
+        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS, epoch_image_paths
     from .stacking import homogenise_and_stack_images
     from .extraction import common_phase_centre, phase_centre_string
     from .finder import DEFAULTS as FINDER_DEFAULTS
 except ImportError:
     from utils import msg, title, get_system_resources, DEFAULT_SEED, SIMULATION_TRUTH_FILE, \
-        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS
+        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS, epoch_image_paths
     from stacking import homogenise_and_stack_images
     from extraction import common_phase_centre, phase_centre_string
     from finder import DEFAULTS as FINDER_DEFAULTS
@@ -81,7 +81,8 @@ def setup_argument_parser():
     parser.add_argument('--no-stack', action='store_true',
                         help='Build no deep image; an epoch catalogue (THRESHOLDS.ref_index) is the reference')
     parser.add_argument('-r', '--rms', type=parse_rms_arg, default=False,
-                        help='Fixed image RMS in Jy/beam, or "false" to let PyBDSF measure it (default: false)')
+                        help='Fixed image RMS in Jy/beam, or "false" for the source finder to measure '
+                             'it (default: false)')
     parser.add_argument('-e', '--extraction', choices=EXTRACTION_METHODS, default='astkat',
                         help='Source finder: AstKAT\'s own finder, or PyBDSF (default: astkat)')
     parser.add_argument('--seed', type=int, default=DEFAULT_SEED,
@@ -330,7 +331,7 @@ def initialise_project():
         msg(f"{mode.capitalize()} simulation: BOOKKEEPING.rms set to 1")
     if mode == 'catalogue':
         # The images share one phase centre, which extraction.py would otherwise record.
-        images = sorted(p for p in image_path.glob('*.fits') if not p.name.endswith('_stacked.fits'))
+        images = epoch_image_paths(image_path)
         config['BOOKKEEPING']['phase_ctr'] = phase_centre_string(common_phase_centre(images))
 
     config_file = directories['astkat_files'] / "astkat.yaml"

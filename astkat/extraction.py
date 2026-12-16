@@ -35,11 +35,11 @@ from astropy.io import fits
 
 try:
     from .utils import (msg, title, remove_observation_properties_entries, is_simulated, load_system_resources,
-                        extraction_settings)
+                        extraction_settings, epoch_image_paths)
     from .finder import extract_image
 except ImportError:
     from utils import (msg, title, remove_observation_properties_entries, is_simulated, load_system_resources,
-                       extraction_settings)
+                       extraction_settings, epoch_image_paths)
     from finder import extract_image
 
 try:
@@ -93,8 +93,7 @@ def find_images(config):
     if deep_path is not None and not deep_path.exists():
         raise FileNotFoundError(f"Deep image not found: {deep_path}")
 
-    epoch_images = [str(p) for p in sorted(image_dir.glob('*.fits'))
-                    if deep_path is None or p.name != deep_path.name]
+    epoch_images = [str(p) for p in epoch_image_paths(image_dir, None if deep_path is None else deep_path.name)]
     if not epoch_images:
         raise FileNotFoundError(f"No epoch images found in {image_dir}")
 

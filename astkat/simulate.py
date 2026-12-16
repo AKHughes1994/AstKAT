@@ -82,7 +82,8 @@ Writes, in the output directory
     noise and reference modes also
     true_extended_sources.csv         extended source components, with their intrinsic shapes
     true_extended_sources_pixels.reg  their intrinsic half-maximum ellipses (DS9, image pixels)
-    noise_scale.fits                  the noise-level map s, when --noise-variation is above 0
+    truth/noise_scale.fits            the noise-level map s, when --noise-variation is above 0 (in a subfolder,
+                                      so the image folder holds only epoch images)
     catalogue mode also
     matched_catalog.npz               the matched catalogue, columns as in utils.CATALOG_COLUMNS
     observation_properties.json       per-epoch image properties, as extraction.py writes them
@@ -1411,10 +1412,12 @@ def run_simulation(args):
         fwhm = args.noise_variation_fwhm * image_size
         start = time.perf_counter()
         noise_scale = noise_scale_map(rngs['noise_scale'], image_size, args.noise_variation, fwhm)
-        fits.PrimaryHDU(data=noise_scale.astype(np.float32)).writeto(output_dir / 'noise_scale.fits', overwrite=True)
+        scale_file = output_dir / 'truth' / 'noise_scale.fits'
+        scale_file.parent.mkdir(exist_ok=True)
+        fits.PrimaryHDU(data=noise_scale.astype(np.float32)).writeto(scale_file, overwrite=True)
         msg(f"Noise level varies as exp({args.noise_variation:g} f), f of correlation FWHM {fwhm:.0f} px: "
             f"{noise_scale.min():.3f} to {noise_scale.max():.3f} times the epoch rms, saved to "
-            f"{output_dir / 'noise_scale.fits'} ({time.perf_counter() - start:.1f} s)")
+            f"{scale_file} ({time.perf_counter() - start:.1f} s)")
 
     rng = rngs['epochs']
     epochs, rows, paths, noise_checks, reference_ratios = [], [], [], [], []

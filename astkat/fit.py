@@ -50,13 +50,13 @@ try:
                         epoch_frequencies, frequency_bands, DEFAULT_SEED, extraction_settings,
                         apply_aberration_correction_from_config, load_epoch_times, is_simulated,
                         aberration_scale, observatory_location, SIMULATION_TRUTH_FILE, ARCSEC_PER_RAD,
-                        tangent_plane_arcsec)
+                        tangent_plane_arcsec, epoch_image_paths)
 except ImportError:
     from utils import (msg, title, parse_phase_center, column_index, CATALOG_COLUMNS, S_CODES, AMBIGUOUS,
                        epoch_frequencies, frequency_bands, DEFAULT_SEED, extraction_settings,
                        apply_aberration_correction_from_config, load_epoch_times, is_simulated,
                        aberration_scale, observatory_location, SIMULATION_TRUTH_FILE, ARCSEC_PER_RAD,
-                       tangent_plane_arcsec)
+                       tangent_plane_arcsec, epoch_image_paths)
 
 
 CONFIG_FILE = Path('astkat_files') / 'astkat.yaml'
@@ -303,7 +303,7 @@ def pixel_size_arcsec(config, epochs, results_dir=RESULTS_DIR):
         sizes = [max(props['cdelt1_deg'][e], props['cdelt2_deg'][e]) for e in epochs]
         return float(max(sizes)) * 3600.0
 
-    image = sorted(Path(config['BOOKKEEPING']['image_dir']).glob('*.fits'))[0]
+    image = epoch_image_paths(config['BOOKKEEPING']['image_dir'])[0]
     header = fits.getheader(image)
     msg(f"Pixel size read from {image.name}")
     return max(abs(header['CDELT1']), abs(header['CDELT2'])) * 3600.0

@@ -72,6 +72,36 @@ def extraction_settings(config):
     return settings
 
 
+def epoch_image_paths(image_dir, exclude=None):
+    """
+    The epoch images in a directory: its FITS files with a restoring beam (BMAJ in the header), sorted by name.
+
+    Stacked deep images (*_stacked.fits) and the file named exclude are left out, and so is any FITS file with no
+    beam, such as simulate.py's noise_scale.fits; each of those is logged.
+
+    Parameters
+    ----------
+    image_dir : str or Path
+    exclude : str or None
+        A file name to leave out, such as the deep image's.
+
+    Returns
+    -------
+    list of Path
+    """
+    from astropy.io import fits
+
+    images = []
+    for path in sorted(Path(image_dir).glob('*.fits')):
+        if path.name.endswith('_stacked.fits') or path.name == exclude:
+            continue
+        if 'BMAJ' not in fits.getheader(path):
+            msg(f"Skipping {path.name}: no restoring beam (BMAJ), so not an epoch image")
+            continue
+        images.append(path)
+    return images
+
+
 def column_index(name):
     """Index of a named column in the matched catalogue array (see CATALOG_COLUMNS)."""
     return CATALOG_COLUMNS.index(name)
