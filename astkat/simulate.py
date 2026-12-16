@@ -102,9 +102,13 @@ Writes, in plots/ of the working directory
 import argparse
 import csv
 import json
+import multiprocessing
+import os
+import resource
 import secrets
 import time
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -122,16 +126,18 @@ from scipy.optimize import curve_fit
 from scipy.signal import fftconvolve
 
 try:
+    from .utils import get_system_resources
     from .utils import msg, title, DEFAULT_SEED, SIMULATION_TRUTH_FILE, CATALOG_COLUMNS, S_CODES, \
         PYBDSF_SNR_THRESHOLD, parse_phase_center
     from .extraction import image_properties
-    from .finder import measure_noise, read_image
+    from .finder import measure_noise, read_image, primary_beam_radius, DEFAULTS as FINDER_DEFAULTS
     from .plot import simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
 except ImportError:
+    from utils import get_system_resources
     from utils import msg, title, DEFAULT_SEED, SIMULATION_TRUTH_FILE, CATALOG_COLUMNS, S_CODES, \
         PYBDSF_SNR_THRESHOLD, parse_phase_center
     from extraction import image_properties
-    from finder import measure_noise, read_image
+    from finder import measure_noise, read_image, primary_beam_radius, DEFAULTS as FINDER_DEFAULTS
     from plot import simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
 
 
@@ -175,6 +181,8 @@ NOISE_CHECK_SIZE = 512           # pixels per side of the region whose noise aut
 NOISE_CHECK_MAX_LAG = 10.0       # default largest lag measured (--max-lag), in BMAJ; capped at a quarter of the
                                  # ... noise field's side
 NOISE_CHECK_LOBE = 0.2           # the connected region above this rho around zero lag is fitted
+MEMORY_FRACTION = 0.75          # reference mode: share of available memory the parallel measurements may use
+MEMORY_HEADROOM = 1.5           # ... and each one's measured peak memory is budgeted at this many times
 SOURCE_LEVEL = 5.0               # reference mode: pixels beyond this many robust sigma are masked as sources
 MAD_TO_SIGMA = 1.4826
 RANDOM_STREAMS = ('truth', 'beams', 'field_rms', 'epochs', 'extended', 'noise_scale')   # independent random
@@ -991,7 +999,8 @@ def measure_region(path, header, beam, region, max_lag_beams):
 def measure_radius(path, max_lag_beams, radius_deg=None):
     """
     Noise of a reference image as the source finder measures it: finder.measure_noise, emission masked, within
-    radius_deg of the centre (None: the primary beam's half-power radius).
+    radius_deg of the centre (None: the primary beam's half-power radius), on the image cut to that circle plus
+    one rms box of margin.
 
     Returns
     -------
@@ -1001,6 +1010,14 @@ def measure_radius(path, max_lag_beams, radius_deg=None):
         correlation's own reach) and radius_deg.
     """
     image, beam, pixel_scale, frequency_hz, _ = read_image(path)
+    # Only the circle is measured: cut the image to it, centred on the image centre, with one rms box of margin
+    # so the rms map at its edge sees the same pixels as in the whole image
+    radius = (primary_beam_radius(frequency_hz) if radius_deg is None else radius_deg) * 3600.0 / pixel_scale
+    beam_area = np.pi * beam[0] * beam[1] / (4.0 * np.log(2.0))
+    half = int(np.ceil(radius + np.sqrt(FINDER_DEFAULTS['box_beams'] * beam_area)))
+    ny, nx = image.shape
+    half = min(half, ny // 2, nx // 2)
+    image = image[ny // 2 - half:ny // 2 + half, nx // 2 - half:nx // 2 + half]
     noise = measure_noise(image, beam, pixel_scale, frequency_hz, radius_deg=radius_deg)
     centre = noise['acf'].shape[0] // 2
     lag = min(int(np.ceil(max_lag_beams * beam[0])), centre)
@@ -1119,6 +1136,58 @@ def reference_paths(entries):
     return paths
 
 
+def measure_reference(path, region, max_lag_beams, radius_deg, log):
+    """
+    One reference image: its header checks, beam and properties, and its noise (measure_radius, or measure_region
+    in a box), with its autocorrelation's central lobe fitted. Lines go to log. Returns read_references' record.
+    """
+    measuring = time.perf_counter()
+    header = fits.getheader(path)
+    size, pixel_scale = header['NAXIS1'], abs(header['CDELT1']) * 3600.0
+    if header['NAXIS2'] != size or not np.isclose(abs(header['CDELT2']) * 3600.0, pixel_scale, rtol=1e-6):
+        raise ValueError(f"{path} is {header['NAXIS1']} x {header['NAXIS2']} px of "
+                         f"{abs(header['CDELT1']) * 3600:.4f} x {abs(header['CDELT2']) * 3600:.4f} arcsec; "
+                         f"reference images must be square with square pixels")
+    beam = make_beam(header['BMAJ'] * 3600.0 / pixel_scale, header['BMIN'] * 3600.0 / pixel_scale,
+                     float(header['BPA']))
+
+    if region is None:
+        measured = measure_radius(path, max_lag_beams, radius_deg)
+        measured.update({'centre': None, 'residual': None})
+        log(f"{Path(path).name}: rms {measured['rms'] * 1e6:.1f} uJy/beam within {measured['radius_deg']:.3f} deg, "
+            f"{measured['masked'] * 100:.1f}% masked as emission, {time.perf_counter() - measuring:.1f} s")
+    else:
+        measured = measure_region(path, header, beam, region, max_lag_beams)
+        measured['masked'] = float(1.0 - measured['used'].mean())
+        log(f"{Path(path).name}: rms {measured['rms'] * 1e6:.1f} uJy/beam in the box, "
+            f"{time.perf_counter() - measuring:.1f} s")
+    fwhm, _ = fit_central_lobe(measured['rho'], beam)
+    lag = measured['rho'].shape[0] // 2
+    if lag < np.ceil(max_lag_beams * beam['bmaj_pixels']):
+        log(f"{Path(path).name}: autocorrelation lags capped at {lag} px ({lag / beam['bmaj_pixels']:.1f} BMAJ)"
+            + (f", a quarter of the {region['size']} px noise region" if region else ""))
+    if region is not None and measured['n_excess']:
+        log(f"WARNING: {Path(path).name} has {measured['n_excess']} px beyond {SOURCE_LEVEL:g} sigma in the noise "
+            f"region centred on (x, y) = {measured['centre']} (largest {measured['peak']:.1f} sigma)")
+        log("they are masked with a margin of one BMAJ, but a source-free region is better")
+
+    # Right ascension wrapped to [0, 360): some headers store it as a negative angle
+    return {'path': path, 'image_size': size, 'pixel_scale': pixel_scale,
+            'centre': (float(header['CRVAL1']) % 360.0, float(header['CRVAL2'])),
+            'frequency_hz': float(header['CRVAL3']), 'date_obs': Time(header['DATE-OBS']).isot,
+            'beam': beam, 'region_centre': measured['centre'], 'sigma': measured['rms'],
+            'radius_deg': measured.get('radius_deg'), 'masked': measured['masked'],
+            'rho': measured['rho'], 'residual': measured['residual'],
+            'correlation_fwhm_pixels': fwhm}
+
+
+def _reference_task(path, region, max_lag_beams, radius_deg):
+    """measure_reference in a worker: its record, its log lines and the worker's peak memory (GB, Linux kB)."""
+    lines = []
+    record = measure_reference(path, region, max_lag_beams, radius_deg, lines.append)
+    return record, lines, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
+
+
 def read_references(paths, region, max_lag_beams, radius_deg=None, debug=False):
     """
     Geometry, beam and noise of each real image that reference mode reproduces, in time order.
@@ -1126,7 +1195,10 @@ def read_references(paths, region, max_lag_beams, radius_deg=None, debug=False):
     Only the most common frequency band is kept (stacking.select_single_band,
     which logs the bands found), and every image kept and left out is listed.
     Every kept image must be square with one size, one pixel scale and one
-    phase centre. The noise of each is measured within radius_deg of its
+    phase centre. The images are measured in spawned workers: the first alone,
+    for its peak memory, then as many at once as cores and usable memory
+    (MEMORY_FRACTION) / (MEMORY_HEADROOM x that peak) allow. The noise of each
+    is measured within radius_deg of its
     centre as the source finder measures it (measure_radius), or, given a
     region (parse_region), in that box with measure_region, where a warning
     names every image with pixels beyond SOURCE_LEVEL sigma, which are masked
@@ -1172,42 +1244,30 @@ def read_references(paths, region, max_lag_beams, radius_deg=None, debug=False):
         msg(f"  {'kept    ' if path in kept else 'left out'} {Path(path).name} ({frequency:.3f} GHz)")
 
     references, start = [], time.perf_counter()
-    for path in kept:
-        measuring = time.perf_counter()
-        header = fits.getheader(path)
-        size, pixel_scale = header['NAXIS1'], abs(header['CDELT1']) * 3600.0
-        if header['NAXIS2'] != size or not np.isclose(abs(header['CDELT2']) * 3600.0, pixel_scale, rtol=1e-6):
-            raise ValueError(f"{path} is {header['NAXIS1']} x {header['NAXIS2']} px of "
-                             f"{abs(header['CDELT1']) * 3600:.4f} x {abs(header['CDELT2']) * 3600:.4f} arcsec; "
-                             f"reference images must be square with square pixels")
-        beam = make_beam(header['BMAJ'] * 3600.0 / pixel_scale, header['BMIN'] * 3600.0 / pixel_scale,
-                         float(header['BPA']))
+    resources = get_system_resources(MEMORY_FRACTION)
+    cores = resources['optimal_processes_cpu']
+    os.environ['OMP_NUM_THREADS'] = '1'   # inherited by spawned workers before they import numpy
 
-        if region is None:
-            measured = measure_radius(path, max_lag_beams, radius_deg)
-            measured.update({'centre': None, 'residual': None})
-            msg(f"{Path(path).name}: rms {measured['rms'] * 1e6:.1f} uJy/beam within {measured['radius_deg']:.3f} deg, "
-                f"{measured['masked'] * 100:.1f}% masked as emission, {time.perf_counter() - measuring:.1f} s")
-        else:
-            measured = measure_region(path, header, beam, region, max_lag_beams)
-            measured['masked'] = float(1.0 - measured['used'].mean())
-        fwhm, _ = fit_central_lobe(measured['rho'], beam)
-        lag = measured['rho'].shape[0] // 2
-        if lag < np.ceil(max_lag_beams * beam['bmaj_pixels']):
-            msg(f"{Path(path).name}: autocorrelation lags capped at {lag} px ({lag / beam['bmaj_pixels']:.1f} BMAJ)"
-                + (f", a quarter of the {region['size']} px noise region" if region else ""))
-        if region is not None and measured['n_excess']:
-            msg(f"WARNING: {Path(path).name} has {measured['n_excess']} px beyond {SOURCE_LEVEL:g} sigma in the noise "
-                f"region centred on (x, y) = {measured['centre']} (largest {measured['peak']:.1f} sigma)")
-            msg("they are masked with a margin of one BMAJ, but a source-free region is better")
+    def run(paths_now, n_workers):
+        peak = 0.0
+        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+            futures = [pool.submit(_reference_task, path, region, max_lag_beams, radius_deg) for path in paths_now]
+            for future in as_completed(futures):
+                record, lines, peak_gb = future.result()
+                for line in lines:
+                    msg(line)
+                references.append(record)
+                peak = max(peak, peak_gb)
+        return peak
 
-        references.append({'path': path, 'image_size': size, 'pixel_scale': pixel_scale,
-                           'centre': (float(header['CRVAL1']), float(header['CRVAL2'])),
-                           'frequency_hz': float(header['CRVAL3']), 'date_obs': Time(header['DATE-OBS']).isot,
-                           'beam': beam, 'region_centre': measured['centre'], 'sigma': measured['rms'],
-                           'radius_deg': measured.get('radius_deg'), 'masked': measured['masked'],
-                           'rho': measured['rho'], 'residual': measured['residual'],
-                           'correlation_fwhm_pixels': fwhm})
+    # The first image alone, to measure its peak memory; then the rest as many at once as cores and usable memory
+    # / (MEMORY_HEADROOM x that peak) allow
+    peak = run(kept[:1], 1)
+    if len(kept) > 1:
+        n_workers = max(1, min(cores, int(resources['usable_memory_gb'] / (MEMORY_HEADROOM * peak)), len(kept) - 1))
+        msg(f"Remaining {len(kept) - 1} reference images on {n_workers} process(es): "
+            f"{resources['usable_memory_gb']:.1f} GB usable, {peak:.2f} GB per image")
+        run(kept[1:], n_workers)
     references.sort(key=lambda r: Time(r['date_obs']).mjd)
     msg(f"Reference noise measured in {time.perf_counter() - start:.1f} s ({len(references)} images)")
 
