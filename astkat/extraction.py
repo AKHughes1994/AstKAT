@@ -323,7 +323,8 @@ def run_finder(image_path, config, output_file, deep=False, ncores=None, log=msg
     log(f"AstKAT finder on {Path(image_path).name}: snr_threshold={threshold}"
         + "".join(f", {k}={v}" for k, v in options.items()))
     with threadpool_limits(ncores) if ncores and threadpool_limits else nullcontext():
-        extract_image(image_path, output_file, threshold, options, fixed_rms(image_path, config, deep), log)
+        extract_image(image_path, output_file, threshold, options, fixed_rms(image_path, config, deep), log,
+                      zoom_radius_deg=(config.get('MCMC') or {}).get('max_phase_offset_deg'))
 
 
 def extract(image_path, config, overwrite=False, deep=False, ncores=None, log=msg):

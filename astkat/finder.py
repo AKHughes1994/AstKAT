@@ -35,6 +35,7 @@ PyBDSF's column names, so filtering.py reads either finder's catalogues. For scr
 
 import time
 import warnings
+from pathlib import Path
 
 import numpy as np
 from astropy.io import fits
@@ -76,6 +77,8 @@ DEFAULTS = {
     'saddle_separate': 3.0,      # a component this many rms above the saddle to a brighter one is separate; below,
                                  # ... two Gaussians against one (BIC) decide
     'size_floor': 0.01,          # chi2_size: fractional systematic on each beam axis width
+    'field_figures': True,       # extraction: per image, its SNR map and islands painted by outcome, the full field
+                                 # ... and a zoom on the joint fit's region (plots/extraction/)
 }
 
 # The effective beam: the median free-fit shape of single components at or above EFFECTIVE_SNR, at least
@@ -371,7 +374,7 @@ def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, optio
 # THE FINDER
 # ============================================================================
 
-def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=None, rms=None):
+def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=None, rms=None, return_maps=False):
     """
     Every component of one image, fitted.
 
@@ -391,6 +394,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
         Overrides of DEFAULTS.
     rms : float or None
         A fixed rms instead of the measured map (simulated images of known noise).
+    return_maps : bool
+        Also return the SNR map and the island labels, for plot.finder_field_figure.
 
     Returns
     -------
@@ -407,7 +412,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
         island, n_components         island label and its number of components
         status                       'single', 'blend' (fitted jointly in its island) or 'flagged' (not fitted;
                                      x, y at its brightest pixel, peak and snr there, the rest NaN)
-    and effective_beam, the (2, 2) pixel covariance the size test used.
+    and effective_beam, the (2, 2) pixel covariance the size test used. With return_maps, also a dict of snr
+    (float32) and labels (int, 0 outside islands), the maps the components came from.
     """
     options = {**DEFAULTS, **(options or {})}
     beam_cov = beam_covariance(*beam)
@@ -480,7 +486,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     out['peak'][flagged] = image[py[flagged], px[flagged]]
     out['rms'] = sigma[py, px].astype(float)
     out['snr'] = out['peak'] / out['rms']
-    return {**out, 'island': island, 'n_components': n_components, 'status': status, 'effective_beam': effective}
+    catalogue = {**out, 'island': island, 'n_components': n_components, 'status': status, 'effective_beam': effective}
+    return (catalogue, {'snr': snr, 'labels': labels}) if return_maps else catalogue
 
 
 # ============================================================================
@@ -561,7 +568,7 @@ def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz):
     return len(table)
 
 
-def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg):
+def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg, zoom_radius_deg=None):
     """
     find_sources on one image file, its catalogue written by write_catalogue; the pipeline's entry point.
 
@@ -575,11 +582,29 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
         A fixed rms instead of the measured map.
     log : callable
         Takes each log line.
+    zoom_radius_deg : float or None
+        With FINDER field_figures, the radius about the phase centre (the reference pixel) the zoomed figure shows
+        and the circle drawn; None draws the full field only.
     """
     start = time.perf_counter()
+    figures = {**DEFAULTS, **(options or {})}['field_figures']
     image, beam, pixel_scale, frequency_hz, wcs = read_image(image_path)
-    catalogue = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    found = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms, return_maps=figures)
+    catalogue, maps = found if figures else (found, None)
+    del image
     n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz)
+    if figures:
+        try:
+            from .plot import finder_field_figure
+        except ImportError:
+            from plot import finder_field_figure
+        circle = None
+        if zoom_radius_deg is not None:
+            cx, cy = wcs.wcs.crpix - 1.0
+            circle = (cx, cy, zoom_radius_deg * 3600.0 / pixel_scale, f"Joint fit region, {zoom_radius_deg:g} deg")
+        paths = finder_field_figure(f"extraction/{Path(image_path).stem}", maps['snr'], maps['labels'],
+                                    catalogue['island'], catalogue['status'], snr_threshold, circle)
+        log("Field figures: " + ", ".join(str(p) for p in paths))
     status = catalogue['status']
     log(f"{n} components written ({int(np.sum(status == 'single'))} alone in their island, "
         f"{int(np.sum(status == 'blend'))} fitted jointly), {int(np.sum(status == 'flagged'))} in extended islands "

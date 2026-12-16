@@ -11,6 +11,7 @@ Used by
     offsets.py    offsets_figures
     target.py     target_figure
     simulate.py   simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
+    finder.py     finder_field_figure
 """
 
 from pathlib import Path
@@ -1688,3 +1689,90 @@ def fit_cutout_figure(stem, data, model, used, inside, x_lo, y_lo, fitted, beam,
         ax.set_yticklabels([])
     fig.tight_layout()
     save_figure(fig, stem)
+
+
+
+# ============================================================================
+# SOURCE FINDER
+# ============================================================================
+
+FIELD_PIXELS = 2048              # finder field figures larger than this are reduced by block maximum
+ZOOM_PIXELS = 4096               # the zoom on the joint fit's region is reduced only beyond this
+# Island outcomes painted in the finder's field figure, by code; a block of several takes the highest
+FIELD_PAINT = ((1, 'Island below THRESHOLD, not fitted', '0.8'),
+               (2, 'Alone in its island', 'tab:green'),
+               (3, 'Fitted jointly in its island', 'tab:blue'),
+               (4, 'Flagged extended, not fitted', 'tab:purple'))
+
+
+def block_max(image, factor):
+    """image reduced by factor along each axis, each block to its maximum (edge rows and columns that do not fill
+    a block dropped)."""
+    ny, nx = image.shape[0] // factor * factor, image.shape[1] // factor * factor
+    return image[:ny, :nx].reshape(ny // factor, factor, nx // factor, factor).max(axis=(1, 3))
+
+
+def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle=None):
+    """
+    One image as the source finder saw it: its SNR map, and its islands painted by outcome.
+
+    An island is green if its one component was fitted alone, blue if its components were fitted jointly, purple
+    if flagged as extended (not fitted), and light grey if no component reached the detection threshold. Written
+    to plots/{stem}.png, reduced by block maximum to FIELD_PIXELS. With circle, (x, y, radius, label) in pixels,
+    the circle is drawn and, when smaller than the image, a zoom on it is written to plots/{stem}_zoom.png, reduced
+    only beyond ZOOM_PIXELS and sized to one image pixel per figure pixel.
+
+    Returns
+    -------
+    list of Path
+        The figures written.
+    """
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    code = np.zeros(labels.max() + 1, dtype=np.int8)
+    code[1:] = 1
+    for value, outcome in ((2, 'single'), (3, 'blend'), (4, 'flagged')):
+        np.maximum.at(code, island[status == outcome], value)
+    painted = code[labels]
+    ny, nx = snr.shape
+    paint = ListedColormap([colour for _, _, colour in FIELD_PAINT])
+    handles = [Patch(color=colour, label=label.replace('THRESHOLD', f'{snr_threshold:g} sigma'))
+               for _, label, colour in FIELD_PAINT]
+    if circle is not None:
+        handles.append(Line2D([], [], color=HIGHLIGHT_COLOUR, ls='--', label=circle[3]))
+
+    def draw(view, pixels, name):
+        x0, x1, y0, y1 = view
+        cut = (slice(y0, y1), slice(x0, x1))
+        factor = max(1, int(np.ceil(max(x1 - x0, y1 - y0) / pixels)))
+        shown = block_max(painted[cut], factor)
+        extent = (x0 - 0.5, x0 + shown.shape[1] * factor - 0.5, y0 - 0.5, y0 + shown.shape[0] * factor - 0.5)
+        # A panel spans about 0.78 of each half of the figure; the zoom is sized for one image pixel per figure pixel
+        side = min(max(shown.shape) / DPI / 0.78, 16.0) if name.endswith('_zoom') else 8.0
+        set_style()
+        fig, axes = plt.subplots(1, 2, figsize=(2.0 * side, side), gridspec_kw={'wspace': 0.08})
+        axes[0].imshow(block_max(snr[cut], factor), origin='lower', cmap=COLOUR_MAP, vmin=-3.0, vmax=10.0,
+                       interpolation='nearest', extent=extent)
+        axes[0].set_title('SNR, -3 (white) to 10 (dark)')
+        axes[1].set_title('Islands by outcome')
+        axes[1].imshow(np.ma.masked_equal(shown, 0), origin='lower', cmap=paint, vmin=0.5,
+                       vmax=len(FIELD_PAINT) + 0.5, interpolation='nearest', extent=extent)
+        for ax in axes:
+            if circle is not None:
+                ax.add_patch(Circle(circle[:2], circle[2], fill=False, ec=HIGHLIGHT_COLOUR, lw=0.8, ls='--'))
+            ax.set_xlim(extent[0], extent[1])
+            ax.set_ylim(extent[2], extent[3])
+            ax.set_xlabel('x (pixels)')
+        axes[1].set_yticklabels([])
+        axes[0].set_ylabel('y (pixels)')
+        fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, 0.92), ncol=len(handles))
+        save_figure(fig, name, formats=EPOCH_FORMATS, quiet=True)
+        return PLOTS_DIR / f"{name}.{EPOCH_FORMATS[0]}"
+
+    paths = [draw((0, nx, 0, ny), FIELD_PIXELS, stem)]
+    if circle is not None and 2.0 * circle[2] < min(nx, ny):
+        cx, cy, r = circle[:3]
+        paths.append(draw((max(int(cx - r), 0), min(int(np.ceil(cx + r)), nx), max(int(cy - r), 0),
+                           min(int(np.ceil(cy + r)), ny)), ZOOM_PIXELS, stem + '_zoom'))
+    return paths
