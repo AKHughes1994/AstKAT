@@ -103,6 +103,7 @@ import argparse
 import csv
 import json
 import secrets
+import time
 import warnings
 from pathlib import Path
 
@@ -604,6 +605,21 @@ def synthesise_noise(residual, image_size, sigma, rng):
     return noise[:image_size, :image_size] * sigma / np.sqrt(variance)
 
 
+class Stopwatch:
+    """Wall time per named stage, accumulated: lap(name) charges the time since the last lap to name."""
+
+    def __init__(self):
+        self.seconds, self.last = {}, time.perf_counter()
+
+    def lap(self, name):
+        now = time.perf_counter()
+        self.seconds[name] = self.seconds.get(name, 0.0) + now - self.last
+        self.last = now
+
+    def line(self):
+        return f"{sum(self.seconds.values()):.1f} s: " + ", ".join(f"{k} {v:.1f}" for k, v in self.seconds.items())
+
+
 def synthesise_from_correlation(rho, image_size, sigma, rng):
     """
     Stationary Gaussian noise with a measured correlation coefficient, by filtering white noise.
@@ -1103,7 +1119,7 @@ def reference_paths(entries):
     return paths
 
 
-def read_references(paths, region, max_lag_beams, radius_deg=None):
+def read_references(paths, region, max_lag_beams, radius_deg=None, debug=False):
     """
     Geometry, beam and noise of each real image that reference mode reproduces, in time order.
 
@@ -1126,6 +1142,8 @@ def read_references(paths, region, max_lag_beams, radius_deg=None):
         Largest lag of the autocorrelation, in units of BMAJ.
     radius_deg : float or None
         Without a region: the radius, None for the primary beam's half-power radius.
+    debug : bool
+        Keep only the first image kept (--debug).
 
     Returns
     -------
@@ -1146,12 +1164,16 @@ def read_references(paths, region, max_lag_beams, radius_deg=None):
     paths = reference_paths(paths)
     kept = select_single_band(paths)
     msg(f"Reference mode uses only the most common frequency band: {len(kept)} of {len(paths)} images kept")
+    if debug:
+        kept = kept[:1]
+        msg(f"--debug: only {Path(kept[0]).name}")
     for path in paths:
         frequency = fits.getheader(path).get('CRVAL3', 0.0) / 1e9
         msg(f"  {'kept    ' if path in kept else 'left out'} {Path(path).name} ({frequency:.3f} GHz)")
 
-    references = []
+    references, start = [], time.perf_counter()
     for path in kept:
+        measuring = time.perf_counter()
         header = fits.getheader(path)
         size, pixel_scale = header['NAXIS1'], abs(header['CDELT1']) * 3600.0
         if header['NAXIS2'] != size or not np.isclose(abs(header['CDELT2']) * 3600.0, pixel_scale, rtol=1e-6):
@@ -1165,7 +1187,7 @@ def read_references(paths, region, max_lag_beams, radius_deg=None):
             measured = measure_radius(path, max_lag_beams, radius_deg)
             measured.update({'centre': None, 'residual': None})
             msg(f"{Path(path).name}: rms {measured['rms'] * 1e6:.1f} uJy/beam within {measured['radius_deg']:.3f} deg, "
-                f"{measured['masked'] * 100:.1f}% masked as emission")
+                f"{measured['masked'] * 100:.1f}% masked as emission, {time.perf_counter() - measuring:.1f} s")
         else:
             measured = measure_region(path, header, beam, region, max_lag_beams)
             measured['masked'] = float(1.0 - measured['used'].mean())
@@ -1187,6 +1209,7 @@ def read_references(paths, region, max_lag_beams, radius_deg=None):
                            'rho': measured['rho'], 'residual': measured['residual'],
                            'correlation_fwhm_pixels': fwhm})
     references.sort(key=lambda r: Time(r['date_obs']).mjd)
+    msg(f"Reference noise measured in {time.perf_counter() - start:.1f} s ({len(references)} images)")
 
     first = references[0]
     for r in references[1:]:
@@ -1257,8 +1280,8 @@ def run_simulation(args):
 
     # Reference mode takes the number of epochs and the pixel scale from the images; every mode takes the size
     # from -s, so a given seed puts the true sources at the same pixels.
-    references = (read_references(args.reference, args.reference_region, args.max_lag, args.noise_radius)
-                  if reference else None)
+    references = (read_references(args.reference, args.reference_region, args.max_lag, args.noise_radius,
+                                  args.debug) if reference else None)
     n_images = len(references) if reference else args.n_images
     n_total = n_images + args.n_bad_freq_epochs
     image_size = args.image_size
@@ -1326,15 +1349,17 @@ def run_simulation(args):
     noise_scale = 1.0
     if not flat and args.noise_variation > 0:
         fwhm = args.noise_variation_fwhm * image_size
+        start = time.perf_counter()
         noise_scale = noise_scale_map(rngs['noise_scale'], image_size, args.noise_variation, fwhm)
         fits.PrimaryHDU(data=noise_scale.astype(np.float32)).writeto(output_dir / 'noise_scale.fits', overwrite=True)
         msg(f"Noise level varies as exp({args.noise_variation:g} f), f of correlation FWHM {fwhm:.0f} px: "
             f"{noise_scale.min():.3f} to {noise_scale.max():.3f} times the epoch rms, saved to "
-            f"{output_dir / 'noise_scale.fits'}")
+            f"{output_dir / 'noise_scale.fits'} ({time.perf_counter() - start:.1f} s)")
 
     rng = rngs['epochs']
     epochs, rows, paths, noise_checks, reference_ratios = [], [], [], [], []
     for e in range(n_total):
+        clock = Stopwatch()
         beam = beams[e]
         ref = references[e] if reference else None
         noise_check = None
@@ -1369,20 +1394,26 @@ def run_simulation(args):
         x = x_true + dx - east / pixel_scale
         y = y_true + dy + north / pixel_scale
 
+        clock.lap('draws')
         image = render_sources(x, y, peak, beam, image_size)
+        clock.lap('point sources')
         if n_extended:
             image += extended_image(extended, beam, median_beam, field_rms, (-east / pixel_scale, north / pixel_scale),
                                     image_size)
+            clock.lap('extended sources')
         if flat:
             image += rng.normal(FLAT_BACKGROUND, FLAT_BACKGROUND_SIGMA, image.shape)
         elif reference:
             # Noise with the reference image's autocorrelation and rms, checked against it before sources are added
             noise = (synthesise_from_correlation(ref['rho'], image_size, rms, rng) if ref['residual'] is None
                      else synthesise_noise(ref['residual'], image_size, rms, rng))
+            clock.lap('noise')
             noise_check = reference_noise_check(noise, ref)
             image += noise * noise_scale
+            clock.lap('noise check')
             reference_noise_epoch_figure(reference_noise_figure_data(ref, noise_check, args.reference_region,
                                                                      pixel_scale, args.max_lag))
+            clock.lap('figure')
             reference_ratios.append((ref['correlation_fwhm_pixels'] / np.array([beam['bmaj_pixels'],
                                                                                  beam['bmin_pixels']]),
                                      noise_check['ratio']))
@@ -1400,8 +1431,10 @@ def run_simulation(args):
         rms = (field_rms if flat else rms) * gain
         header = fits_header(beam, centre, image_size, pixel_scale, date_obs, frequency, args.mode, rms)
         path = output_dir / f"{settings['prefix']}{e:04d}.fits"
+        clock.lap('noise, scale and header' if not reference else 'scale and header')
         fits.PrimaryHDU(data=image[np.newaxis, np.newaxis].astype(np.float32), header=header).writeto(
             path, overwrite=True)
+        clock.lap('write')
         paths.append(path)
         if catalogue:
             rows.append(catalogue_epoch(x, y, peak * gain, field_rms * gain, beam, centre, image_size,
@@ -1433,6 +1466,7 @@ def run_simulation(args):
                    else ""))
         if reference:
             msg(f"    Reference image {Path(ref['path']).name}")
+        msg(f"    Time {clock.line()}")
         msg("")
 
     save_truth(output_dir, {
@@ -1662,6 +1696,9 @@ def parse_args():
                              'the default (as the source finder: emission masked, within --noise-radius); one '
                              'quoted string, a centre as RA Dec colon separated or as 0-based pixel x y, and a side '
                              'length in pixels, e.g. "17:27:43.3 -16:12:04 400" or "2048 1800 400"')
+    parser.add_argument('--debug', action='store_true',
+                        help='reference mode: only the first reference image (one epoch), to check settings and '
+                             'timing quickly')
     parser.add_argument('--noise-radius', type=float, default=None, metavar='DEG',
                         help='reference mode without --reference-region: the radius of the image centre the noise '
                              'is measured within, in degrees (default: the primary beam\'s half-power radius at the '
@@ -1761,8 +1798,9 @@ def parse_args():
         parser.error('--noise-variation must be >= 0 and --noise-variation-fwhm positive')
     if (args.mode == 'reference') != (args.reference is not None):
         parser.error('--reference is required by, and only used in, reference mode')
-    if args.mode != 'reference' and (args.reference_region is not None or args.noise_radius is not None):
-        parser.error('--reference-region and --noise-radius are only used in reference mode')
+    if args.mode != 'reference' and (args.reference_region is not None or args.noise_radius is not None
+                                     or args.debug):
+        parser.error('--reference-region, --noise-radius and --debug are only used in reference mode')
     if args.reference_region is not None and args.noise_radius is not None:
         parser.error('give --reference-region (a box) or --noise-radius (a radius), not both')
     if args.max_lag <= 0:
