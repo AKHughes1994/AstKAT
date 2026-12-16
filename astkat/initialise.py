@@ -9,7 +9,7 @@ START,END stacks a range, -d uses an existing deep image instead and
 
 Usage
     python initialise.py -n PROJECT -i IMAGE_DIR [-s START,END | -d DEEP_IMAGE | --no-stack] [-r RMS]
-                         [--seed SEED] [--simulated]
+                         [-e {pybdsf,astkat}] [--seed SEED] [--simulated]
 """
 
 import argparse
@@ -21,14 +21,16 @@ import yaml
 
 try:
     from .utils import msg, title, get_system_resources, DEFAULT_SEED, SIMULATION_TRUTH_FILE, \
-        PYBDSF_SNR_THRESHOLD
+        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS
     from .stacking import homogenise_and_stack_images
     from .extraction import common_phase_centre, phase_centre_string
+    from .finder import DEFAULTS as FINDER_DEFAULTS
 except ImportError:
     from utils import msg, title, get_system_resources, DEFAULT_SEED, SIMULATION_TRUTH_FILE, \
-        PYBDSF_SNR_THRESHOLD
+        PYBDSF_SNR_THRESHOLD, EXTRACTION_METHODS
     from stacking import homogenise_and_stack_images
     from extraction import common_phase_centre, phase_centre_string
+    from finder import DEFAULTS as FINDER_DEFAULTS
 
 
 PROJECT_DIRECTORIES = ('pybdsf_files', 'astkat_files', 'plots', 'results', 'logs')
@@ -80,6 +82,8 @@ def setup_argument_parser():
                         help='Build no deep image; an epoch catalogue (THRESHOLDS.ref_index) is the reference')
     parser.add_argument('-r', '--rms', type=parse_rms_arg, default=False,
                         help='Fixed image RMS in Jy/beam, or "false" to let PyBDSF measure it (default: false)')
+    parser.add_argument('-e', '--extraction', choices=EXTRACTION_METHODS, default='pybdsf',
+                        help='Source finder: PyBDSF, or AstKAT\'s own finder (default: pybdsf)')
     parser.add_argument('--seed', type=int, default=DEFAULT_SEED,
                         help=f'Random seed used throughout the pipeline (default: {DEFAULT_SEED})')
     parser.add_argument('--simulated', action='store_true',
@@ -93,7 +97,7 @@ def setup_argument_parser():
 # ============================================================================
 
 def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
-                          seed=DEFAULT_SEED, simulated=False):
+                          seed=DEFAULT_SEED, simulated=False, extraction='pybdsf'):
     """
     Default astkat.yaml contents for a new project.
 
@@ -113,6 +117,8 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
         Random seed for simulation, MCMC fitting and posterior draws.
     simulated : bool
         Simulated project; turns off the aberration correction.
+    extraction : str
+        Source finder, EXTRACTION.method: 'pybdsf' or 'astkat'.
 
     Returns
     -------
@@ -132,19 +138,27 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
             'rms': rms,                             # fixed image noise in Jy/beam, or False for PyBDSF's map
             'seed': seed,                           # random seed for stacking, sampling and posterior draws
             'simulated': bool(simulated),           # simulated data contain no aberration
-            'memory_safety_fraction': 0.5,          # share of free memory the stacker may use
+            'memory_safety_fraction': 0.75,         # share of free memory parallel steps may use
         },
-        'PYBDSF': {
-            'snr_threshold': PYBDSF_SNR_THRESHOLD,  # detection threshold (thresh_pix), in sigma; below MCMC.flux_censor_snr
+        'EXTRACTION': {                             # settings shared by both source finders
+            'method': extraction,                   # 'pybdsf', or 'astkat' for AstKAT's own finder (finder.py)
+            'snr_threshold': PYBDSF_SNR_THRESHOLD,  # detection threshold, in sigma; below MCMC.flux_censor_snr
+            'overwrite': False,                     # re-run the finder when a catalogue already exists
+            'parallel': True,                       # images in parallel as memory allows; false runs one at a time
+        },
+        'PYBDSF': {                                 # method pybdsf
             'thresh_isl': 3.0,                      # island boundary threshold, in sigma
             'fix_to_beam': True,                    # fit Gaussians with the beam's shape
             'flag_maxsize_fwhm': 0.1,
-            'overwrite': False,                     # re-run PyBDSF when a catalogue already exists
             'zargs': {'quiet': True},               # extra keyword arguments passed to bdsf.process_image
         },
+        'FINDER': dict(FINDER_DEFAULTS),            # method astkat: finder.DEFAULTS explains each
         'THRESHOLDS': {
             'flux_threshold': 0.5,                 # point-like if the median |total flux / peak flux - 1| is below this
             'size_threshold': 0.5,                 # ... and the median |size / beam - 1| on both axes is below this
+                                                    # ... (PyBDSF catalogues; the AstKAT finder's use size_clip_sigma)
+            'size_clip_sigma': 3.0,                 # AstKAT finder: sources whose median size chi2 lies this many
+                                                    # ... robust sigma above the population's (in log) are dropped
             'single_fraction': 0.25,                 # least fraction of a source's detections with PyBDSF S_Code S
             'ambiguous_fraction': 0.1,              # most epochs (as a share of those with a match) a source may be
                                                     # ... ambiguous or blended (S_Code A); more is a blended pair
@@ -206,7 +220,7 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
             # near the threshold are not biased high
             'snr_from_median_flux': False,          # True: SNR from the median detected flux density, not fitted
             'flux_censor_snr': 5.0,                 # peaks below this many rms count as censored; at least 0.5
-                                                    # ... above PYBDSF.snr_threshold, so detection there is complete
+                                                    # ... above EXTRACTION.snr_threshold, so detection there is complete
             'detection_floor': 0.01,                # chance a source is missed for reasons other than its flux density
             'detection_censor_snr': round(PYBDSF_SNR_THRESHOLD - 0.2, 2),
                                                     # detection as a cut on the fitted peak, in rms: PyBDSF's
@@ -308,7 +322,7 @@ def initialise_project():
     # Project directories and astkat.yaml, the configuration every later step reads.
     directories = create_project_structure()
     config = create_project_config(args.name, args.deep_image, stack, str(image_path),
-                                   args.rms, args.seed, simulated)
+                                   args.rms, args.seed, simulated, args.extraction)
 
     # Flat and catalogue simulations define their SNRs for a unit rms.
     if mode in ('flat', 'catalogue'):

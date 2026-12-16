@@ -47,8 +47,22 @@ Modes
     g_e normal of sigma f_sys (--flux-sys), and each source's peak by
     1 + f_frac N(0, 1), an error of its own (--flux-frac).
 
+    Noise and reference modes also add extended sources, --extended-fraction
+    of the point sources and at least one when on, each a
+    chain of overlapping elliptical Gaussians of intrinsic FWHM 1 to 3 times
+    the median BMAJ. Every epoch convolves them with its own beam at a fixed
+    integrated flux density and shifts them by its translation. They test how
+    extended emission is handled and are not in true_source_positions.csv.
+
+    In noise and reference modes the noise level also varies smoothly across
+    the field: each epoch's noise is multiplied by s = exp(a f), f a unit-variance
+    Gaussian random field of correlation FWHM --noise-variation-fwhm and a set by
+    --noise-variation, with mean(s^2) = 1 so the image rms is still the epoch rms.
+    The map is fixed on the sky, the same in every epoch.
+
 Usage
     python simulate.py --mode noise -b 0.01
+    python simulate.py --mode noise --extended-fraction 0.05
     python simulate.py --mode flat -a 1.0 -b 0.01
     python simulate.py --mode catalogue -a 1.0 -b 0.01 -k 1.3
     python simulate.py --mode reference --reference images/ --reference-region "2048 1800 400" -b 0.01
@@ -61,6 +75,10 @@ Writes, in the output directory
     true_source_positions.csv/.reg    true source positions (and *_pixels.reg)
     expected_values.json              injected parameters and per-epoch truth
     per_epoch_offsets.csv             injected epoch translations, RA and Dec in arcsec, and flux scales g_e
+    noise and reference modes also
+    true_extended_sources.csv         extended source components, with their intrinsic shapes
+    true_extended_sources_pixels.reg  their intrinsic half-maximum ellipses (DS9, image pixels)
+    noise_scale.fits                  the noise-level map s, when --noise-variation is above 0
     catalogue mode also
     matched_catalog.npz               the matched catalogue, columns as in utils.CATALOG_COLUMNS
     observation_properties.json       per-epoch image properties, as extraction.py writes them
@@ -147,11 +165,27 @@ BAD_FREQ_FACTOR = 10.0           # frequency of the deliberately wrong epochs (-
 FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
 
 NOISE_CHECK_SIZE = 512           # pixels per side of the region whose noise autocorrelation is measured
-NOISE_CHECK_MAX_LAG = 6.0        # default largest lag measured (--max-lag), in units of BMAJ
+NOISE_CHECK_MAX_LAG = 10.0       # default largest lag measured (--max-lag), in BMAJ; capped at a quarter of the
+                                 # ... noise field's side
 NOISE_CHECK_LOBE = 0.2           # the connected region above this rho around zero lag is fitted
 SOURCE_LEVEL = 5.0               # reference mode: pixels beyond this many robust sigma are masked as sources
 MAD_TO_SIGMA = 1.4826
-RANDOM_STREAMS = ('truth', 'beams', 'field_rms', 'epochs')   # independent random streams, one per purpose
+RANDOM_STREAMS = ('truth', 'beams', 'field_rms', 'epochs', 'extended', 'noise_scale')   # independent random
+                                                                          # ... streams, one per purpose; appending
+                                                                          # ... one leaves the rest unchanged
+
+NOISE_VARIATION = 0.2            # noise and reference modes: noise level s = exp(a f), a this (--noise-variation)
+NOISE_VARIATION_FWHM = 0.1       # FWHM of f's correlation, as a fraction of the image side (--noise-variation-fwhm)
+
+EXTENDED_FRACTION = 0.03         # noise and reference modes: extended sources per point source (--extended-fraction)
+EXTENDED_COMPONENTS = (3, 6)     # Gaussians per extended source, inclusive
+EXTENDED_SIZE = (1.0, 3.0)       # intrinsic FWHM of each component's major axis, in units of the median BMAJ;
+                                 # ... the minor axis lies between the lower bound and the major axis
+EXTENDED_STEP = (0.25, 0.5)      # separation of neighbouring components over the sum of their major FWHMs;
+                                 # ... at most 0.5, so neighbours overlap at half maximum
+EXTENDED_BEND = 30.0             # sigma of the change in chain direction from one component to the next, degrees
+EXTENDED_PA_SCATTER = 20.0       # sigma of each component's major axis about the chain direction, degrees
+EXTENDED_SNR = (10.0, 100.0)     # peak SNR of each component in an image at the median beam, log-uniform
 
 
 # ============================================================================
@@ -594,6 +628,39 @@ def reference_noise_check(noise, reference):
     return {'fwhm_pixels': fwhm, 'pa_deg': pa, 'ratio': fwhm / reference['correlation_fwhm_pixels'], 'rho': rho}
 
 
+def noise_scale_map(rng, image_size, amplitude, fwhm_pixels):
+    """
+    Smooth map of the noise level, s = exp(amplitude f), scaled so mean(s^2) = 1.
+
+    f is white noise convolved (periodically, by FFT) with a circular Gaussian
+    of FWHM fwhm_pixels / sqrt(2), so its autocorrelation has FWHM
+    fwhm_pixels, then normalised to zero mean and unit variance. The scaling
+    keeps the image rms equal to that of the noise it multiplies.
+
+    Parameters
+    ----------
+    rng : numpy.random.Generator
+    image_size : int
+        Pixels per side.
+    amplitude : float
+        Standard deviation of ln s about its mean.
+    fwhm_pixels : float
+        Correlation FWHM of f, pixels.
+
+    Returns
+    -------
+    ndarray, shape (image_size, image_size)
+    """
+    sigma = fwhm_pixels * FWHM_TO_SIGMA / np.sqrt(2.0)
+    ky, kx = np.fft.fftfreq(image_size)[:, np.newaxis], np.fft.rfftfreq(image_size)[np.newaxis, :]
+    # Fourier transform of a unit-area Gaussian kernel of that sigma
+    transfer = np.exp(-2.0 * np.pi ** 2 * sigma ** 2 * (kx ** 2 + ky ** 2))
+    field = np.fft.irfft2(np.fft.rfft2(rng.standard_normal((image_size, image_size))) * transfer,
+                          s=(image_size, image_size))
+    scale = np.exp(amplitude * (field - field.mean()) / field.std())
+    return scale / np.sqrt(np.mean(scale ** 2))
+
+
 def render_sources(x, y, amplitudes, beam, image_size):
     """Image of beam-shaped point sources at pixel positions (x, y)."""
     table = QTable({'amplitude': amplitudes, 'x_mean': x, 'y_mean': y,
@@ -601,6 +668,140 @@ def render_sources(x, y, amplitudes, beam, image_size):
                     'y_stddev': np.full(len(x), beam['bmin_sigma']),
                     'theta': np.full(len(x), np.radians(beam['bpa_deg'] + 90))})
     return make_model_image((image_size, image_size), Gaussian2D(), table, x_name='x_mean', y_name='y_mean')
+
+
+# ============================================================================
+# EXTENDED SOURCES
+# ============================================================================
+
+def draw_extended_sources(rng, n_sources, image_size, bmaj_pixels):
+    """
+    Intrinsic components of extended sources, each a chain of overlapping elliptical Gaussians.
+
+    A chain of EXTENDED_COMPONENTS Gaussians starts in a random direction that
+    turns by EXTENDED_BEND per step. Each component's major axis follows the
+    chain direction within EXTENDED_PA_SCATTER, and neighbours are separated
+    by EXTENDED_STEP times the sum of their major FWHMs, so they overlap.
+    Each chain is placed at random, wholly inside EDGE_BUFFER of the edge.
+
+    Parameters
+    ----------
+    rng : numpy.random.Generator
+    n_sources : int
+        Number of extended sources.
+    image_size : int
+        Pixels per side.
+    bmaj_pixels : float
+        BMAJ the component sizes are scaled to (the median over epochs), pixels.
+
+    Returns
+    -------
+    dict
+        Per component, arrays of shape (n_components,): source_id, x, y
+        (0-based pixels, before any epoch translation), fwhm_major,
+        fwhm_minor (intrinsic, pixels), pa_deg (East of North) and snr (peak
+        SNR in an image at the median beam).
+    """
+    keys = ('source_id', 'x', 'y', 'fwhm_major', 'fwhm_minor', 'pa_deg', 'snr')
+    columns = {key: [] for key in keys}
+    for i in range(n_sources):
+        n = int(rng.integers(EXTENDED_COMPONENTS[0], EXTENDED_COMPONENTS[1] + 1))
+        major = rng.uniform(*EXTENDED_SIZE, n) * bmaj_pixels
+        minor = rng.uniform(EXTENDED_SIZE[0] * bmaj_pixels, major)
+        direction = rng.uniform(-180.0, 180.0) + np.concatenate([[0.0], np.cumsum(rng.normal(0.0, EXTENDED_BEND,
+                                                                                              n - 1))])
+        # Each step runs along the direction of the component it reaches; pixel x increases to the West
+        step = rng.uniform(*EXTENDED_STEP, n - 1) * (major[:-1] + major[1:])
+        angle = np.radians(direction[1:])
+        x = np.concatenate([[0.0], np.cumsum(-step * np.sin(angle))])
+        y = np.concatenate([[0.0], np.cumsum(step * np.cos(angle))])
+
+        # Centred on the component mean, then placed so every component's half-maximum ellipse stays inside
+        x, y = x - x.mean(), y - y.mean()
+        reach = np.max(np.hypot(x, y) + major)
+        low, high = EDGE_BUFFER + reach, image_size - EDGE_BUFFER - reach
+        if low >= high:
+            raise ValueError(f"Extended source {i} reaches {reach:.0f} px from its centre, too far for a "
+                             f"{image_size} px image; use a larger -s or fewer components")
+        x0, y0 = rng.uniform(low, high, 2)
+
+        pa = ((direction + rng.normal(0.0, EXTENDED_PA_SCATTER, n) + 90.0) % 180.0) - 90.0
+        snr = np.exp(rng.uniform(np.log(EXTENDED_SNR[0]), np.log(EXTENDED_SNR[1]), n))
+        for key, value in zip(keys, (np.full(n, i), x + x0, y + y0, major, minor, pa, snr)):
+            columns[key].append(value)
+    if not n_sources:
+        return {key: np.array([]) for key in keys}
+    return {key: np.concatenate(value) for key, value in columns.items()}
+
+
+def extended_image(components, beam, median_beam, rms, shift, image_size):
+    """
+    Image of the extended source components in one epoch, convolved with its beam.
+
+    Each component's intrinsic covariance plus the beam's gives its image
+    shape. Its integrated flux density is fixed by its peak SNR at the
+    median beam, so its peak in Jy/beam scales as sqrt(det C_beam / det C)
+    from epoch to epoch.
+
+    Parameters
+    ----------
+    components : dict
+        From draw_extended_sources.
+    beam, median_beam : dict
+        This epoch's beam and the median beam, from make_beam.
+    rms : float
+        Noise of an image at the median beam, which sets the flux densities.
+    shift : tuple of 2 float
+        Pixel shift (dx, dy) of the epoch translation.
+    image_size : int
+
+    Returns
+    -------
+    ndarray, shape (image_size, image_size)
+    """
+    if not len(components['x']):
+        return np.zeros((image_size, image_size))
+    beam_cov = pixel_covariance(beam['bmaj_pixels'], beam['bmin_pixels'], beam['bpa_deg'])
+    median_cov = pixel_covariance(median_beam['bmaj_pixels'], median_beam['bmin_pixels'], median_beam['bpa_deg'])
+    rows = []
+    for major, minor, pa, snr in zip(components['fwhm_major'], components['fwhm_minor'], components['pa_deg'],
+                                     components['snr']):
+        intrinsic = pixel_covariance(major, minor, pa)
+        cov = intrinsic + beam_cov
+        # Peak at the median beam is snr rms; the integrated flux density, peak times area over beam area, is kept
+        peak = snr * rms * np.sqrt(np.linalg.det(intrinsic + median_cov) * np.linalg.det(beam_cov)
+                                   / (np.linalg.det(median_cov) * np.linalg.det(cov)))
+        values, vectors = np.linalg.eigh(cov)
+        rows.append((peak, np.sqrt(values[1]), np.sqrt(values[0]), np.arctan2(vectors[1, 1], vectors[0, 1])))
+    peak, x_stddev, y_stddev, theta = (np.array(v) for v in zip(*rows))
+    table = QTable({'amplitude': peak, 'x_mean': components['x'] + shift[0], 'y_mean': components['y'] + shift[1],
+                    'x_stddev': x_stddev, 'y_stddev': y_stddev, 'theta': theta})
+    return make_model_image((image_size, image_size), Gaussian2D(), table, x_name='x_mean', y_name='y_mean')
+
+
+def write_extended_sources(output_dir, components, centre, image_size, pixel_scale):
+    """Extended source components to true_extended_sources.csv and their half-maximum ellipses to a DS9 file."""
+    ra, dec = pixels_to_radec(components['x'], components['y'], centre, image_size, pixel_scale)
+    with open(output_dir / 'true_extended_sources.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['source_id', 'component', 'ra_deg', 'dec_deg', 'x_pixels', 'y_pixels',
+                         'fwhm_major_pixels', 'fwhm_minor_pixels', 'pa_deg', 'peak_snr_median_beam'])
+        ids = components['source_id'].astype(int)
+        for k in range(len(ids)):
+            component = int(np.sum(ids[:k] == ids[k]))
+            writer.writerow([ids[k], component] + [f"{v:.17g}" for v in (
+                ra[k], dec[k], components['x'][k], components['y'][k], components['fwhm_major'][k],
+                components['fwhm_minor'][k], components['pa_deg'][k], components['snr'][k])])
+
+    style = 'dashlist=8 3 font="helvetica 10 normal roman" select=1 highlite=1 dash=0 fixed=0 edit=1 move=1'
+    with open(output_dir / 'true_extended_sources_pixels.reg', 'w') as f:
+        f.write(f"# Region file format: DS9 version 4.1\nglobal color=cyan width=2 {style}\nimage\n")
+        # DS9 ellipse: semi-axes, then the major axis angle counter-clockwise from +x, which is PA + 90
+        for k in range(len(components['x'])):
+            f.write(f"ellipse({components['x'][k] + 1:.6f},{components['y'][k] + 1:.6f},"
+                    f"{components['fwhm_major'][k] / 2:.6f},{components['fwhm_minor'][k] / 2:.6f},"
+                    f"{components['pa_deg'][k] + 90.0:.4f}) # text={{E{int(components['source_id'][k])}}}\n")
+    msg(f"Extended sources saved to {output_dir / 'true_extended_sources.csv'} (with DS9 regions)")
 
 
 # ============================================================================
@@ -681,8 +882,8 @@ def measure_region(path, header, beam, region, max_lag_beams):
     The robust sigma is 1.4826 MAD of the region's finite pixels; pixels
     beyond SOURCE_LEVEL times it are counted and masked as sources and the
     mask grown by one BMAJ; the rms is that of the remaining pixels, whose
-    autocorrelation is measured out to max_lag_beams BMAJ. The region must be at least four
-    times that lag per side, or an error gives the size needed.
+    autocorrelation is measured out to max_lag_beams BMAJ, capped at a
+    quarter of the region's side.
 
     Parameters
     ----------
@@ -724,11 +925,7 @@ def measure_region(path, header, beam, region, max_lag_beams):
     excess = finite & (np.abs(field - median) > SOURCE_LEVEL * sigma)
     sources = binary_dilation(excess, structure=disk)
     used = finite & ~sources
-    max_lag = int(np.ceil(max_lag_beams * beam['bmaj_pixels']))
-    if field.shape[0] < 4 * max_lag:
-        raise ValueError(f"The reference region box of {field.shape[0]} px is too small for lags out to "
-                         f"{max_lag_beams:g} BMAJ ({max_lag} px) in {path}; use a box of at least "
-                         f"{4 * max_lag} px or a smaller --max-lag")
+    max_lag = min(int(np.ceil(max_lag_beams * beam['bmaj_pixels'])), field.shape[0] // 4)
     rho = noise_autocorrelation(np.where(finite, field, 0.0), max_lag, used)
     residual = np.where(used, field - field[used].mean(), 0.0).astype(np.float32)
     return {'field': field, 'centre': centre, 'finite': finite, 'used': used, 'median': median,
@@ -894,6 +1091,10 @@ def read_references(paths, region, max_lag_beams):
 
         measured = measure_region(path, header, beam, region, max_lag_beams)
         fwhm, _ = fit_central_lobe(measured['rho'], beam)
+        lag = measured['rho'].shape[0] // 2
+        if lag < np.ceil(max_lag_beams * beam['bmaj_pixels']):
+            msg(f"{Path(path).name}: autocorrelation lags capped at {lag} px ({lag / beam['bmaj_pixels']:.1f} BMAJ), "
+                f"a quarter of the {region['size']} px noise region")
         if measured['n_excess']:
             msg(f"WARNING: {Path(path).name} has {measured['n_excess']} px beyond {SOURCE_LEVEL:g} sigma in the noise "
                 f"region centred on (x, y) = {measured['centre']} (largest {measured['peak']:.1f} sigma)")
@@ -1025,6 +1226,27 @@ def run_simulation(args):
     msg(f"Field centre RA {centre[0]:.4f}, Dec {centre[1]:.4f} deg; SNR {snr.min():.1f} to {snr.max():.1f}"
         + ("" if flat else f"; field RMS {field_rms:.4g}" + (" (median of the reference images)" if reference else "")))
 
+    # Extended sources, noise and reference modes only: fixed on the sky, with sizes set by the median beam
+    n_extended = 0 if flat or args.extended_fraction == 0 else max(1, round(args.extended_fraction * args.n_sources))
+    median_beam = make_beam(float(np.median([b['bmaj_pixels'] for b in beams[:n_images]])),
+                            float(np.median([b['bmin_pixels'] for b in beams[:n_images]])), 0.0)
+    extended = draw_extended_sources(rngs['extended'], n_extended, image_size, median_beam['bmaj_pixels'])
+    if n_extended:
+        write_extended_sources(output_dir, extended, centre, image_size, pixel_scale)
+        msg(f"{n_extended} extended sources, {len(extended['x'])} components of intrinsic FWHM "
+            f"{EXTENDED_SIZE[0]:g} to {EXTENDED_SIZE[1]:g} x the median BMAJ ({median_beam['bmaj_pixels']:.1f} px), "
+            f"peak SNR {EXTENDED_SNR[0]:g} to {EXTENDED_SNR[1]:g} at the median beam")
+
+    # Noise level map, noise and reference modes only: fixed on the sky, so drawn once
+    noise_scale = 1.0
+    if not flat and args.noise_variation > 0:
+        fwhm = args.noise_variation_fwhm * image_size
+        noise_scale = noise_scale_map(rngs['noise_scale'], image_size, args.noise_variation, fwhm)
+        fits.PrimaryHDU(data=noise_scale.astype(np.float32)).writeto(output_dir / 'noise_scale.fits', overwrite=True)
+        msg(f"Noise level varies as exp({args.noise_variation:g} f), f of correlation FWHM {fwhm:.0f} px: "
+            f"{noise_scale.min():.3f} to {noise_scale.max():.3f} times the epoch rms, saved to "
+            f"{output_dir / 'noise_scale.fits'}")
+
     rng = rngs['epochs']
     epochs, rows, paths, noise_checks, reference_ratios = [], [], [], [], []
     for e in range(n_total):
@@ -1063,13 +1285,16 @@ def run_simulation(args):
         y = y_true + dy + north / pixel_scale
 
         image = render_sources(x, y, peak, beam, image_size)
+        if n_extended:
+            image += extended_image(extended, beam, median_beam, field_rms, (-east / pixel_scale, north / pixel_scale),
+                                    image_size)
         if flat:
             image += rng.normal(FLAT_BACKGROUND, FLAT_BACKGROUND_SIGMA, image.shape)
         elif reference:
             # Noise with the reference image's autocorrelation and rms, checked against it before sources are added
             noise = synthesise_noise(ref['residual'], image_size, rms, rng)
             noise_check = reference_noise_check(noise, ref)
-            image += noise
+            image += noise * noise_scale
             reference_noise_epoch_figure(reference_noise_figure_data(ref, noise_check, args.reference_region,
                                                                      pixel_scale, args.max_lag))
             reference_ratios.append((ref['correlation_fwhm_pixels'] / np.array([beam['bmaj_pixels'],
@@ -1077,7 +1302,7 @@ def run_simulation(args):
                                      noise_check['ratio']))
         else:
             noise = correlated_noise(rng, image_size, beam, rms, not args.no_spatial_correlation)
-            image += noise
+            image += noise * noise_scale
             # The noise autocorrelation against the beam, checked before sources are added
             if not args.no_spatial_correlation:
                 noise_check = noise_correlation_check(noise, beam, pixel_scale, args.max_lag,
@@ -1129,6 +1354,8 @@ def run_simulation(args):
         'seed': args.seed, 'reference_images': [r['path'] for r in references] if reference else None,
         'reference_region': args.reference_region['text'] if reference else None,
         'noise_max_lag_bmaj': args.max_lag if args.mode in ('noise', 'reference') else None,
+        'noise_variation': None if flat else args.noise_variation,
+        'noise_variation_fwhm_pixels': None if flat else args.noise_variation_fwhm * image_size,
         'a_parameter': A if flat else None, 'beta': args.beta if flat else None,
         'snr_break': args.snr_break if flat else None,
         'snr_gamma': args.snr_gamma if flat else None,
@@ -1142,6 +1369,10 @@ def run_simulation(args):
         'n_bad_freq_epochs': args.n_bad_freq_epochs,
         'bad_freq_epoch_indices': list(range(n_images, n_total)), 'pointing_center': centre,
         'flux_systematic': args.flux_sys, 'flux_fractional': args.flux_frac,
+        'n_extended': n_extended, 'extended_fraction': None if flat else args.extended_fraction,
+        **({'extended_components': list(EXTENDED_COMPONENTS), 'extended_size_bmaj': list(EXTENDED_SIZE),
+            'extended_step': list(EXTENDED_STEP), 'extended_snr': list(EXTENDED_SNR),
+            'extended_median_bmaj_pixels': median_beam['bmaj_pixels']} if n_extended else {}),
         **({'peak_noise': args.peak_noise, 'outlier_fraction': args.outlier_fraction,
             'outlier_scale': args.outlier_scale} if flat else {}),
         **({'detection_snr': CATALOGUE_DETECTION_SNR} if catalogue else {}),
@@ -1181,7 +1412,7 @@ def catalogue_epoch(x, y, peak, rms, beam, centre, image_size, pixel_scale, freq
               'phase_offset_deg': offset, 'bmaj_deg': beam['bmaj_pixels'] * scale,
               'bmin_deg': beam['bmin_pixels'] * scale, 'bpa_deg': ((beam['bpa_deg'] + 90) % 180) - 90,
               'freq_Hz': frequency, 'flux_ratio': 1.0, 'maj_ratio': 1.0, 'min_ratio': 1.0,
-              's_code': S_CODES.index('S')}
+              's_code': S_CODES.index('S'), 'size_chi2': np.nan}
     table = np.column_stack([np.broadcast_to(np.asarray(values[name], float), peak.shape)
                              for name in CATALOG_COLUMNS])
     table[peak < CATALOGUE_DETECTION_SNR * rms] = np.nan
@@ -1343,8 +1574,8 @@ def parse_args():
                              'and a side length in pixels, e.g. "17:27:43.3 -16:12:04 400" or "2048 1800 400"')
     parser.add_argument('--max-lag', type=float, default=NOISE_CHECK_MAX_LAG,
                         help='noise and reference modes: largest lag of the measured noise autocorrelation, in '
-                             'units of BMAJ; in reference mode the region box must be at least 4 times this per '
-                             f'side (default {NOISE_CHECK_MAX_LAG:g})')
+                             'BMAJ, capped at a quarter of the noise field\'s side (default '
+                             f'{NOISE_CHECK_MAX_LAG:g})')
     parser.add_argument('-o', '--output-dir', default=None,
                         help='output directory (default: sim_images, sim_images_flat, sim_catalogue, '
                              'sim_reference or sim_target)')
@@ -1354,6 +1585,11 @@ def parse_args():
                         help=f"number of epochs (target mode: at most the project's epochs) (default {N_IMAGES})")
     parser.add_argument('-n', '--n-sources', type=int, default=N_SOURCES,
                         help=f'number of sources (default {N_SOURCES})')
+    parser.add_argument('-e', '--extended-fraction', type=float, default=EXTENDED_FRACTION,
+                        help='noise and reference modes: extended sources as a fraction of -n, at least one '
+                             f'unless 0; each a chain of {EXTENDED_COMPONENTS[0]}-{EXTENDED_COMPONENTS[1]} '
+                             f'overlapping Gaussians of intrinsic FWHM {EXTENDED_SIZE[0]:g}-{EXTENDED_SIZE[1]:g} '
+                             f'x BMAJ (default {EXTENDED_FRACTION:g})')
     parser.add_argument('-a', '--a-parameter', type=float, default=1.0,
                         help='flat and catalogue modes: injected A, the SNR term at SNR 1 (default 1.0)')
     parser.add_argument('--beta', type=float, default=1.0,
@@ -1373,6 +1609,12 @@ def parse_args():
     parser.add_argument('--rms-variation', type=float, default=RMS_VARIATION,
                         help=f'noise mode: fractional epoch-to-epoch RMS scatter (default {RMS_VARIATION})')
     parser.add_argument('--no-spatial-correlation', action='store_true', help='noise mode: white noise')
+    parser.add_argument('--noise-variation', type=float, default=NOISE_VARIATION,
+                        help='noise and reference modes: the noise level varies across the field as exp(a f), '
+                             f'f a smooth unit-variance field; a, 0 for none (default {NOISE_VARIATION:g})')
+    parser.add_argument('--noise-variation-fwhm', type=float, default=NOISE_VARIATION_FWHM,
+                        help='correlation FWHM of f as a fraction of the image side '
+                             f'(default {NOISE_VARIATION_FWHM:g})')
     parser.add_argument('--circularise-beams', action='store_true',
                         help='circular beams (BMIN = BMAJ); PyBDSF then fits peaks ~5%% low (see MIN_BEAM_RATIO)')
     parser.add_argument('--same-beam', action='store_true', help='the same beam in every epoch')
@@ -1419,6 +1661,10 @@ def parse_args():
     msg(f"Random seed {args.seed}" + (" (drawn with -R; repeat with --seed)" if args.random_seed else ""))
     if args.n_bad_freq_epochs < 0:
         parser.error('--n-bad-freq-epochs must be >= 0')
+    if args.extended_fraction < 0:
+        parser.error('--extended-fraction must be >= 0')
+    if args.noise_variation < 0 or args.noise_variation_fwhm <= 0:
+        parser.error('--noise-variation must be >= 0 and --noise-variation-fwhm positive')
     if (args.mode == 'reference') != (args.reference is not None):
         parser.error('--reference is required by, and only used in, reference mode')
     if (args.mode == 'reference') != (args.reference_region is not None):

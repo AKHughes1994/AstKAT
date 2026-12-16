@@ -1,0 +1,558 @@
+"""
+AstKAT source finder: point-source positions for astrometry, an alternative to PyBDSF.
+
+find_sources takes one image and returns every component it finds, fitted. In order:
+    1. Noise.        A local rms from a sliding box of box_beams beams, computed on a grid of blocks and
+                     interpolated: first about zero from the negative pixels, then from both signs with the
+                     emission masked and a 3 sigma clip. The noise correlation R comes from the masked image
+                     within the primary beam's half-power radius.
+    2. Components.   Islands are connected regions above thresh_isl. A component is the brightest pixel of a
+                     region of negative curvature, at or above snr_threshold. Two components of an island stay
+                     separate if the dip between them is deep (saddle_separate) or two Gaussians beat one by BIC.
+    3. Island gate.  An island larger than its peaks explain (island_max_beams) or with more than
+                     max_components components is flagged as extended and not fitted.
+    4. Fits.         One elliptical Gaussian per component, jointly within an island of several, by gaussfit.py,
+                     starting at the component's brightest pixel with its value as the peak and the beam's shape:
+                     the component's own island within a window 2 fit_half_width BMAJ a side (fit_region
+                     'island', as PyBDSF), or every pixel of the window with other islands' at zero weight ('box').
+                     With fix_to_beam (the default) a second fit over the same pixels, the shape held at the
+                     beam, gives the position and peak; the free fit gives the shape and its size test.
+                     WLS by default; GLS is an option, with the caveat gaussfit.py describes. Errors are sandwich
+                     errors under R either way. The two-against-one comparison always uses the GLS likelihood,
+                     since BIC needs the right one.
+
+Nothing is cut on size: chi2_size (fitted shape against the beam) is reported only. Which sources are point-like
+is decided later, from their medians over epochs (matching.py), as for PyBDSF.
+
+For the pipeline, extract_image reads an image, finds its sources and writes them as a FITS source list with
+PyBDSF's column names, so filtering.py reads either finder's catalogues. For scripts:
+
+    from astkat.finder import read_image, image_noise, find_sources
+    image, beam, pixel_scale, frequency_hz, wcs = read_image('epoch.fits')
+    catalogue = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0)
+    sigma, acf = image_noise(image, beam, pixel_scale, frequency_hz)   # the noise alone, for gaussfit.py
+"""
+
+import time
+import warnings
+
+import numpy as np
+from astropy.io import fits
+from astropy.table import Table
+from astropy.wcs import WCS, FITSFixedWarning
+from astropy.wcs.utils import proj_plane_pixel_scales
+from scipy.ndimage import (binary_dilation, distance_transform_edt, find_objects, label, maximum,
+                           maximum_position, uniform_filter)
+from scipy.stats import norm
+
+try:
+    from .gaussfit import NoiseModel, beam_covariance, fit_at, fit_group, noise_correlation, size_chi2, shape_of
+    from .utils import msg
+except ImportError:
+    from gaussfit import NoiseModel, beam_covariance, fit_at, fit_group, noise_correlation, size_chi2, shape_of
+    from utils import msg
+
+
+PB_FWHM_1500 = 57.5              # MeerKAT primary beam FWHM at 1.5 GHz, arcmin (Mauch et al. 2020), as 1 / frequency
+EIGHT_CONNECTED = np.ones((3, 3), dtype=bool)
+
+# Options: the FINDER section of astkat.yaml overrides these
+DEFAULTS = {
+    'fit': 'wls',                # 'wls' or 'gls' (see gaussfit.py)
+    'gls_floor': 1e-4,           # GLS: eigenvalue floor of R, as a fraction of its largest
+    'thresh_isl': 3.0,           # island boundary, in rms
+    'box_beams': 300.0,          # beams per rms box; the rms scatters by about 1 / (2 sqrt(box_beams))
+    'fit_half_width': 1.0,       # fit window half-side, in BMAJ
+    'fix_to_beam': True,         # positions and peaks from a fit with the shape held at the beam (as PyBDSF's
+                                 # ... fix_to_beam); a free fit over the same pixels still gives the shape, chi2_size
+                                 # ... and the total flux. 5% less scatter between epochs below SNR 30 on real images
+                                 # ... (diagnose_real.py, box region, WLS)
+    'fit_region': 'island',      # 'island': only the component's island, as PyBDSF; 'box': the whole window, other
+                                 # ... islands' pixels at zero weight. Island scattered 20% less at SNR 5-10 and 10%
+                                 # ... less at 10-30 in simulation (100 images, WLS); the same above
+    'max_components': 3,         # an island with more components is flagged, not fitted
+    'island_max_beams': 4.0,     # an island this many beam areas larger than point sources at its brightest
+                                 # ... max_components peaks would be (ln(peak / thresh_isl) beam areas each) is flagged
+    'saddle_separate': 3.0,      # a component this many rms above the saddle to a brighter one is separate; below,
+                                 # ... two Gaussians against one (BIC) decide
+    'size_floor': 0.01,          # chi2_size: fractional systematic on each beam axis width
+}
+
+# The effective beam: the median free-fit shape of single components at or above EFFECTIVE_SNR, at least
+# EFFECTIVE_MIN of them (else the header beam). Real images render point sources 1-2% wider than the header beam
+# (diagnose_real.py), which a size test against the header beam would read as resolved at high SNR.
+EFFECTIVE_SNR = 10.0
+EFFECTIVE_MIN = 5
+
+# Fixed internals of the rms
+RMS_BLOCKS = 9                   # rms box computed as this many blocks a side (odd, so a box centres on a block)
+MIN_COVERAGE = 0.1               # an rms box with less than this share of usable pixels takes its nearest neighbour's
+CLIP = 3.0                       # rms clip, in rms
+MASK_FRACTION = 0.5              # emission is masked out to this fraction of the rms
+
+
+# ============================================================================
+# NOISE
+# ============================================================================
+
+def rms_blocks(image, use, box, clip_sigma=None):
+    """
+    Sliding-box rms about zero of the pixels in use, on a grid of blocks of box / RMS_BLOCKS pixels.
+
+    Each block's sums are smoothed over RMS_BLOCKS x RMS_BLOCKS blocks (one box), boxes with too few usable
+    pixels take the nearest covered box's value, and the block map is interpolated bilinearly to every pixel.
+    With clip_sigma, pixels beyond CLIP clip_sigma are left out.
+
+    Returns
+    -------
+    ndarray of float32, shape of image
+    """
+    ny, nx = image.shape
+    block = max(1, int(round(box / RMS_BLOCKS)))
+    starts = np.arange(0, nx, block)
+    count = np.zeros((-(-ny // block), len(starts)))
+    squares = np.zeros_like(count)
+    # A strip of block rows at a time, so nothing image-sized is made
+    for i, r in enumerate(range(0, ny, block)):
+        strip, in_use = image[r:r + block], use[r:r + block]
+        if clip_sigma is not None:
+            in_use = in_use & (np.abs(strip) < CLIP * clip_sigma[r:r + block])
+        values = np.where(in_use, strip, 0.0).astype(np.float64)
+        count[i] = np.add.reduceat(in_use.sum(axis=0), starts)
+        squares[i] = np.add.reduceat((values * values).sum(axis=0), starts)
+    count, squares = (uniform_filter(a, size=RMS_BLOCKS, mode='constant') for a in (count, squares))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        sigma = np.sqrt(squares / count)
+    covered = count / block ** 2 >= MIN_COVERAGE
+    if not covered.all():
+        sigma = sigma[tuple(distance_transform_edt(~covered, return_distances=False, return_indices=True))]
+    return upsample(sigma, block, image.shape)
+
+
+def upsample(coarse, block, shape):
+    """Bilinear interpolation of a map at block centres to every pixel (float32), a strip of rows at a time."""
+    ny, nx = shape
+
+    def centres(n):
+        return (np.arange(n) + 0.5) * block - 0.5
+
+    rows = np.array([np.interp(np.arange(nx), centres(coarse.shape[1]), r) for r in coarse])
+    if coarse.shape[0] == 1:
+        return np.broadcast_to(rows[0], shape).astype(np.float32)
+    position = np.interp(np.arange(ny), centres(coarse.shape[0]), np.arange(coarse.shape[0]))
+    low = np.minimum(position.astype(int), coarse.shape[0] - 2)
+    weight = (position - low)[:, None]
+    out = np.empty(shape, dtype=np.float32)
+    for r in range(0, ny, 1024):
+        sl = slice(r, r + 1024)
+        out[sl] = rows[low[sl]] * (1.0 - weight[sl]) + rows[low[sl] + 1] * weight[sl]
+    return out
+
+
+def emission_mask(snr, beam_cov, snr_threshold, thresh_isl):
+    """
+    Islands of snr >= thresh_isl peaking at >= snr_threshold, each grown by a beam ellipse.
+
+    A Gaussian of peak rho falls to thresh_isl at sqrt(2 ln(rho / thresh_isl)) beam sigmas and to MASK_FRACTION
+    at sqrt(2 ln(rho / MASK_FRACTION)); each island is grown by the difference, exact for a point source.
+    """
+    labels, n = label(snr >= thresh_isl, structure=EIGHT_CONNECTED)
+    mask = np.zeros(snr.shape, dtype=bool)
+    precision = np.linalg.inv(beam_cov)
+    sigma_major = np.sqrt(np.linalg.eigvalsh(beam_cov)[1])
+    for i, (slc, peak) in enumerate(zip(find_objects(labels), maximum(snr, labels, np.arange(1, n + 1))), 1):
+        if peak < snr_threshold:
+            continue
+        grow = np.sqrt(2.0 * np.log(peak / MASK_FRACTION)) - np.sqrt(2.0 * np.log(peak / thresh_isl))
+        half = max(int(np.ceil(grow * sigma_major)), 1)
+        dy, dx = np.mgrid[-half:half + 1, -half:half + 1]
+        element = precision[0, 0] * dx ** 2 + 2.0 * precision[0, 1] * dx * dy + precision[1, 1] * dy ** 2 <= grow ** 2
+        element[half, half] = True
+        ys = slice(max(slc[0].start - half, 0), slc[0].stop + half)
+        xs = slice(max(slc[1].start - half, 0), slc[1].stop + half)
+        mask[ys, xs] |= binary_dilation(labels[ys, xs] == i, structure=element)
+    return mask
+
+
+def noise_map(image, finite, beam_cov, box, snr_threshold, thresh_isl):
+    """
+    Local rms (float32) and the emission mask.
+
+    A first rms about zero from the negative pixels (emission is positive) finds the emission; the rms is then
+    taken from both signs off the emission, clipped at CLIP and corrected for the clip's truncation.
+    """
+    negative = rms_blocks(image, (image < 0) & finite, box)
+    detected = emission_mask(image / negative, beam_cov, snr_threshold, thresh_isl)
+    truncation = np.float32(np.sqrt(1.0 - 2.0 * CLIP * norm.pdf(CLIP) / (2.0 * norm.cdf(CLIP) - 1.0)))
+    sigma = negative
+    for _ in range(3):
+        sigma = rms_blocks(image, ~detected & finite, box, clip_sigma=sigma) / truncation
+    return sigma, detected
+
+
+# ============================================================================
+# COMPONENTS
+# ============================================================================
+
+def saddle(snr, inside, a, b, low, high, steps=20):
+    """Highest level at which pixels a and b are connected within inside, by bisection between low and high."""
+    for _ in range(steps):
+        level = 0.5 * (low + high)
+        regions = label(inside & (snr >= level), structure=EIGHT_CONNECTED)[0]
+        if regions[a] > 0 and regions[a] == regions[b]:
+            low = level
+        else:
+            high = level
+    return low
+
+
+def find_components(snr, labels, beam_cov, half, compare, snr_threshold, options):
+    """
+    Islands, their components, and which islands the gate flags.
+
+    Parameters
+    ----------
+    snr : ndarray, shape (ny, nx)
+    labels : ndarray of int, shape (ny, nx)
+        Island labels, 0 outside islands.
+    beam_cov : ndarray, shape (2, 2)
+    half : int
+        Fit window half-side; components closer to the image edge are dropped.
+    compare : callable
+        compare(xa, ya, xb, yb) is True if two Gaussians there fit clearly better than one.
+    snr_threshold : float
+    options : dict
+
+    Returns
+    -------
+    px, py : ndarray of int
+        Component pixels, brightest first.
+    island : ndarray of int
+        Island label of each.
+    flagged : ndarray of bool
+    """
+    thresh_isl, max_components = options['thresh_isl'], options['max_components']
+    boxes = find_objects(labels)
+
+    # Curvature components: the brightest pixel of each region of negative-definite Hessian within an island.
+    # A 2-pixel margin around each island's box gives the same differences as over the whole map.
+    candidates = []
+    for isl, box in enumerate(boxes, 1):
+        rows = slice(max(box[0].start - 2, 0), min(box[0].stop + 2, snr.shape[0]))
+        cols = slice(max(box[1].start - 2, 0), min(box[1].stop + 2, snr.shape[1]))
+        cut = snr[rows, cols].astype(float)
+        gy, gx = np.gradient(cut)
+        gyy, gyx = np.gradient(gy)
+        gxy, gxx = np.gradient(gx)
+        gxy = 0.5 * (gxy + gyx)
+        concave = (gxx < 0) & (gyy < 0) & (gxx * gyy > gxy ** 2) & (labels[rows, cols] == isl)
+        regions, n = label(concave, structure=EIGHT_CONNECTED)
+        ids = np.arange(1, n + 1)
+        for value, (r, c) in zip(np.atleast_1d(maximum(cut, regions, ids)), maximum_position(cut, regions, ids)):
+            candidates.append((value, r + rows.start, c + cols.start))
+    if not candidates:
+        empty = np.array([], dtype=int)
+        return empty, empty, empty, np.array([], dtype=bool)
+
+    peak, py, px = (np.array(v) for v in zip(*candidates))
+    py, px = py.astype(int), px.astype(int)
+    keep = ((peak >= snr_threshold) & (px >= half) & (px < snr.shape[1] - half)
+            & (py >= half) & (py < snr.shape[0] - half))
+    order = np.argsort(-peak[keep])
+    px, py, peak = px[keep][order], py[keep][order], peak[keep][order]
+    island = labels[py, px]
+
+    # Area gate: the island against point sources at its brightest max_components peaks, each covering
+    # ln(peak / thresh_isl) beam areas above thresh_isl
+    omega = 2.0 * np.pi * np.sqrt(np.linalg.det(beam_cov))
+    order = np.lexsort((-peak, island))                       # by island, brightest first within each
+    rank = np.empty(len(order), dtype=int)
+    rank[order] = np.arange(len(order)) - np.searchsorted(island[order], island[order])
+    explained = np.bincount(island, weights=np.where(rank < max_components, np.log(peak / thresh_isl), 0.0),
+                            minlength=labels.max() + 1)
+    area = np.bincount(labels.ravel())
+    too_large = (area[island] / omega - explained[island]) > options['island_max_beams']
+
+    # Brightest first, each against the brighter components kept in its island: separate if the dip to every one
+    # of them is at least saddle_separate, or else two Gaussians beat one
+    kept = []
+    for i in range(len(px)):
+        separate = True
+        if not too_large[i]:
+            box = boxes[island[i] - 1]
+            cut, inside = snr[box], labels[box] == island[i]
+            for j in kept:
+                if island[j] != island[i]:
+                    continue
+                a = (py[i] - box[0].start, px[i] - box[1].start)
+                b = (py[j] - box[0].start, px[j] - box[1].start)
+                depth = peak[i] - saddle(cut, inside, a, b, thresh_isl, peak[i])
+                if depth < options['saddle_separate'] and not compare(px[j], py[j], px[i], py[i]):
+                    separate = False
+                    break
+        if separate:
+            kept.append(i)
+    px, py, island, too_large = px[kept], py[kept], island[kept], too_large[kept]
+
+    # Island gate: too large, or too many components
+    n_components = np.bincount(island, minlength=labels.max() + 1)[island]
+    return px, py, island, too_large | (n_components > max_components)
+
+
+def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, options=None, rms=None):
+    """
+    The rms map and the noise correlation of an image, as find_sources measures them.
+
+    Parameters
+    ----------
+    image : ndarray, shape (ny, nx)
+        Non-finite pixels are left out.
+    beam : tuple
+        (bmaj, bmin) in pixels and bpa in degrees East of North.
+    pixel_scale, frequency_hz : float
+        Arcsec per pixel, and the frequency that sets the primary beam's half-power radius, within which the
+        noise correlation is measured.
+    snr_threshold : float
+        Emission peaking at or above this is masked out of the noise.
+    options : dict or None
+        Overrides of DEFAULTS (thresh_isl and box_beams are used).
+    rms : float or None
+        A fixed rms instead of the measured map.
+
+    Returns
+    -------
+    sigma : ndarray of float32, shape (ny, nx)
+    acf : ndarray
+        From gaussfit.noise_correlation; NoiseModel(acf) is the weighting gaussfit.py takes.
+    """
+    options = {**DEFAULTS, **(options or {})}
+    beam_cov = beam_covariance(*beam)
+    finite = np.isfinite(image)
+    image = np.where(finite, image, 0.0).astype(np.float32)
+    if rms is None:
+        box = int(round(np.sqrt(options['box_beams'] * 2.0 * np.pi * np.sqrt(np.linalg.det(beam_cov))))) | 1
+        sigma, detected = noise_map(image, finite, beam_cov, box, snr_threshold, options['thresh_isl'])
+    else:
+        sigma = np.full(image.shape, rms, dtype=np.float32)
+        detected = emission_mask(image / sigma, beam_cov, snr_threshold, options['thresh_isl'])
+    radius = 0.5 * PB_FWHM_1500 * (1.5e9 / frequency_hz) * 60.0 / pixel_scale
+    return sigma, noise_correlation(image / sigma, ~detected & finite, radius)
+
+
+# ============================================================================
+# THE FINDER
+# ============================================================================
+
+def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=None, rms=None):
+    """
+    Every component of one image, fitted.
+
+    Parameters
+    ----------
+    image : ndarray, shape (ny, nx)
+        Non-finite pixels are treated as blank.
+    beam : tuple
+        Restoring beam (bmaj, bmin) in pixels and bpa in degrees East of North.
+    pixel_scale : float
+        Arcsec per pixel.
+    frequency_hz : float
+        Sets the primary beam's half-power radius, within which the noise correlation is measured.
+    snr_threshold : float
+        Least peak SNR of a component.
+    options : dict or None
+        Overrides of DEFAULTS.
+    rms : float or None
+        A fixed rms instead of the measured map (simulated images of known noise).
+
+    Returns
+    -------
+    dict of ndarray, one entry per component, brightest first
+        x, y, sx, sy                 position and its sandwich error, pixels (0-based); from the fit with the
+                                     shape fixed to the beam when fix_to_beam
+        peak, rms, snr               fitted peak, local rms at the component's pixel, their ratio
+        total                        integrated flux density of the free fit, peak x (fitted area / beam area)
+        fwhm_major, fwhm_minor, pa   shape of the free fit, pixels and degrees East of North
+        chi2_size                    the free fit's shape against the effective beam (3 degrees of freedom;
+                                     EFFECTIVE_SNR), not cut on here
+        chi2_size_header             the same against the header beam
+        chi2_fit                     weighted chi2 per weighted window pixel
+        island, n_components         island label and its number of components
+        status                       'single', 'blend' (fitted jointly in its island) or 'flagged' (not fitted;
+                                     x, y at its brightest pixel, peak and snr there, the rest NaN)
+    and effective_beam, the (2, 2) pixel covariance the size test used.
+    """
+    options = {**DEFAULTS, **(options or {})}
+    beam_cov = beam_covariance(*beam)
+    fitting = dict(beam=beam, half_width=options['fit_half_width'], size_floor=options['size_floor'],
+                   region=options['fit_region'])
+
+    # 1. Noise: the rms map, then R from the noise off the emission within the primary beam's half-power radius
+    sigma, acf = image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    image = np.where(np.isfinite(image), image, 0.0).astype(np.float32)
+    snr = image / sigma
+    weighting = NoiseModel(acf, options['fit'], options['gls_floor'])
+    likelihood = NoiseModel(acf, 'gls', options['gls_floor'])   # for the BIC comparison
+    labels = label(snr >= options['thresh_isl'], structure=EIGHT_CONNECTED)[0]
+
+    def compare(xa, ya, xb, yb):
+        # Two Gaussians against one over the same window, both components' windows; BIC for 6 more parameters
+        own = labels[ya, xa]
+        _, one, n_pixels = fit_group(image, sigma, likelihood, ([xa], [ya]), labels=labels, own=own,
+                                     span=([xb], [yb]), **fitting)
+        _, two, _ = fit_group(image, sigma, likelihood, ([xa, xb], [ya, yb]), labels=labels, own=own, **fitting)
+        return one - two > 6.0 * np.log(n_pixels)
+
+    # 2-3. Components and the island gate
+    half = int(np.ceil(options['fit_half_width'] * beam[0]))
+    px, py, island, flagged = find_components(snr, labels, beam_cov, half, compare, snr_threshold, options)
+    n_components = np.bincount(island, minlength=labels.max() + 1)[island]
+    status = np.where(flagged, 'flagged', np.where(n_components == 1, 'single', 'blend'))
+    columns = ('x', 'y', 'sx', 'sy', 'peak', 'fwhm_major', 'fwhm_minor', 'pa', 'chi2_size', 'chi2_fit', 'c_obs',
+               'cov_precision')
+
+    def fit_all(fix_shape):
+        # 4. Fits: every single in one batch, then each island of several jointly
+        out = {key: np.full((len(px),) + {'c_obs': (2, 2), 'cov_precision': (3, 3)}.get(key, ()), np.nan)
+               for key in columns}
+        single = np.flatnonzero(status == 'single')
+        if len(single):
+            fitted = fit_at(image, sigma, weighting, (px[single], py[single]), fix_shape=fix_shape, labels=labels,
+                            own=island[single], **fitting)
+            for key in columns:
+                out[key][single] = fitted[key]
+        for isl in np.unique(island[status == 'blend']):
+            members = np.flatnonzero(island == isl)
+            fitted = fit_group(image, sigma, weighting, (px[members], py[members]), fix_shape=fix_shape,
+                               labels=labels, own=isl, **fitting)[0]
+            for key in columns:
+                out[key][members] = fitted[key]
+        return out
+
+    # The shape, its size test and the total flux density always come from a free fit. With fix_to_beam, position,
+    # its error and the peak come from a second fit over the same pixels with the shape held at the beam.
+    out = fit_all(fix_shape=False)
+    out['total'] = out['peak'] * out['fwhm_major'] * out['fwhm_minor'] / (beam[0] * beam[1])
+
+    # The size test against the effective beam, the shape the image gives its bright single components
+    bright = (status == 'single') & (out['peak'] / sigma[py, px] >= EFFECTIVE_SNR) & np.isfinite(out['fwhm_major'])
+    effective = np.median(out['c_obs'][bright], axis=0) if bright.sum() >= EFFECTIVE_MIN else beam_cov
+    fitted = np.isfinite(out['fwhm_major'])
+    out['chi2_size_header'] = out.pop('chi2_size')
+    out['chi2_size'] = np.full(len(px), np.nan)
+    out['chi2_size'][fitted] = size_chi2(out['c_obs'][fitted], out['cov_precision'][fitted], effective,
+                                         options['size_floor'])
+    del out['c_obs'], out['cov_precision']
+    if options['fix_to_beam']:
+        fixed = fit_all(fix_shape=True)
+        for key in ('x', 'y', 'sx', 'sy', 'peak', 'chi2_fit'):
+            out[key] = fixed[key]
+
+    # Flagged components: their brightest pixel only
+    out['x'][flagged], out['y'][flagged] = px[flagged], py[flagged]
+    out['peak'][flagged] = image[py[flagged], px[flagged]]
+    out['rms'] = sigma[py, px].astype(float)
+    out['snr'] = out['peak'] / out['rms']
+    return {**out, 'island': island, 'n_components': n_components, 'status': status, 'effective_beam': effective}
+
+
+# ============================================================================
+# IMAGES AND CATALOGUES
+# ============================================================================
+
+def read_image(path):
+    """
+    An image and what the finder needs from its header.
+
+    Returns
+    -------
+    image : ndarray of float32, 2-D
+    beam : tuple
+        (bmaj, bmin) in pixels and bpa in degrees East of North.
+    pixel_scale : float
+        Arcsec per pixel, along declination.
+    frequency_hz : float
+        CRVAL of the frequency axis, else RESTFRQ.
+    wcs : astropy WCS
+        Celestial.
+    """
+    with fits.open(path) as hdul:
+        header, image = hdul[0].header, np.squeeze(hdul[0].data).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', FITSFixedWarning)            # astropy noting header fixes it made
+        wcs = WCS(header).celestial
+    pixel_scale = proj_plane_pixel_scales(wcs)[1] * 3600.0
+    beam = (header['BMAJ'] * 3600.0 / pixel_scale, header['BMIN'] * 3600.0 / pixel_scale, float(header['BPA']))
+    axes = [i for i in range(1, header['NAXIS'] + 1) if 'FREQ' in str(header.get(f'CTYPE{i}', ''))]
+    frequency_hz = float(header[f'CRVAL{axes[0]}'] if axes else header['RESTFRQ'])
+    return image, beam, pixel_scale, frequency_hz, wcs
+
+
+def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz):
+    """
+    The fitted components of a find_sources catalogue as a FITS source list with PyBDSF's column names.
+
+    Flagged components (extended islands, not fitted) are left out. Sizes are fitted, not deconvolved, and
+    Total_flux is the free fit's integral (find_sources' total). S_Code is S for a component alone in
+    its island and C for one of several fitted jointly. Positional errors assume the pixel axes run along right
+    ascension and declination. The finder's own quantities follow PyBDSF's columns, among them Chi2_size
+    against the effective beam, which the header holds as EFF_BMAJ, EFF_BMIN (deg) and EFF_BPA.
+
+    Parameters
+    ----------
+    catalogue : dict of ndarray
+        From find_sources.
+    path : str or Path
+    wcs : astropy WCS
+    pixel_scale, frequency_hz : float
+        Arcsec per pixel, and the frequency written as FREQ0 (filtering.py reads it).
+
+    Returns
+    -------
+    int
+        Rows written.
+    """
+    keep = catalogue['status'] != 'flagged'
+    c = {k: v[keep] for k, v in catalogue.items() if k != 'effective_beam'}
+    ra, dec = wcs.pixel_to_world_values(c['x'], c['y'])
+    degrees = pixel_scale / 3600.0
+    table = Table({
+        'Source_id': np.arange(len(c['x'])), 'Isl_id': c['island'],
+        'RA': ra, 'E_RA': c['sx'] * degrees, 'DEC': dec, 'E_DEC': c['sy'] * degrees,
+        'Total_flux': c['total'],
+        'Peak_flux': c['peak'], 'isl_rms': c['rms'],
+        'Maj': c['fwhm_major'] * degrees, 'Min': c['fwhm_minor'] * degrees, 'PA': c['pa'],
+        'S_Code': np.where(c['status'] == 'single', 'S', 'C'),
+        'Xposn': c['x'], 'Yposn': c['y'], 'E_Xposn': c['sx'], 'E_Yposn': c['sy'],
+        'SNR': c['snr'], 'Chi2_size': c['chi2_size'], 'Chi2_size_header': c['chi2_size_header'],
+        'Chi2_fit': c['chi2_fit'],
+    })
+    eff_major, eff_minor, eff_pa = shape_of(catalogue['effective_beam'][None])
+    table.meta.update({'FREQ0': frequency_hz, 'FINDER': 'AstKAT', 'EFF_BMAJ': float(eff_major[0]) * degrees,
+                       'EFF_BMIN': float(eff_minor[0]) * degrees, 'EFF_BPA': float(eff_pa[0])})
+    table.write(path, overwrite=True)
+    return len(table)
+
+
+def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg):
+    """
+    find_sources on one image file, its catalogue written by write_catalogue; the pipeline's entry point.
+
+    Parameters
+    ----------
+    image_path, output_file : str or Path
+    snr_threshold : float
+    options : dict or None
+        The FINDER section of astkat.yaml.
+    rms : float or None
+        A fixed rms instead of the measured map.
+    log : callable
+        Takes each log line.
+    """
+    start = time.perf_counter()
+    image, beam, pixel_scale, frequency_hz, wcs = read_image(image_path)
+    catalogue = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz)
+    status = catalogue['status']
+    log(f"{n} components written ({int(np.sum(status == 'single'))} alone in their island, "
+        f"{int(np.sum(status == 'blend'))} fitted jointly), {int(np.sum(status == 'flagged'))} in extended islands "
+        f"left out, {time.perf_counter() - start:.0f} s")

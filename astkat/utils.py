@@ -31,10 +31,12 @@ SIMULATION_TRUTH_FILE = 'expected_values.json'
 
 # Columns of the matched catalogue array, shape (n_sources, n_epochs, n_columns).
 # flux_ratio is the fitted Gaussian's total flux over its peak, maj_ratio and min_ratio its axes over
-# the beam's, s_code the index in S_CODES of PyBDSF's S_Code.
+# the beam's, s_code the index in S_CODES of PyBDSF's S_Code, size_chi2 the AstKAT finder's size test
+# against the epoch's effective beam (3 degrees of freedom; NaN for PyBDSF catalogues). New columns go at
+# the end, so older matched catalogues load with them NaN (fit.load_catalog).
 CATALOG_COLUMNS = ('ra_deg', 'dec_deg', 'peak_flux_Jy', 'rms_Jy', 'snr',
                    'phase_offset_deg', 'bmaj_deg', 'bmin_deg', 'bpa_deg', 'freq_Hz',
-                   'flux_ratio', 'maj_ratio', 'min_ratio', 's_code')
+                   'flux_ratio', 'maj_ratio', 'min_ratio', 's_code', 'size_chi2')
 
 # PyBDSF S_Code: S one Gaussian alone in its island, C one Gaussian in an island shared with
 # other sources, M several Gaussians. A is set by matching.py: an epoch where several sources
@@ -43,9 +45,28 @@ CATALOG_COLUMNS = ('ra_deg', 'dec_deg', 'peak_flux_Jy', 'rms_Jy', 'snr',
 S_CODES = ('S', 'C', 'M', 'A')
 AMBIGUOUS = S_CODES.index('A')
 
-# PyBDSF thresh_pix for the epoch images, in sigma: the default PYBDSF.snr_threshold, and the
-# detection threshold of simulate.py's catalogue mode.
+# Detection threshold for the epoch images, in sigma: the default EXTRACTION.snr_threshold (PyBDSF's thresh_pix,
+# or the AstKAT finder's least component SNR), and the detection threshold of simulate.py's catalogue mode.
 PYBDSF_SNR_THRESHOLD = 4.0
+EXTRACTION_METHODS = ('pybdsf', 'astkat')
+
+
+def extraction_settings(config):
+    """
+    The settings shared by both source finders: method ('pybdsf' or 'astkat'), snr_threshold, overwrite, parallel.
+
+    Read from the EXTRACTION section of astkat.yaml. Projects made before it existed keep the last three in
+    PYBDSF and have no method, so they fall back to those and to PyBDSF.
+    """
+    legacy, section = config.get('PYBDSF', {}), config.get('EXTRACTION', {})
+    settings = {'method': section.get('method', 'pybdsf'),
+                'snr_threshold': float(section.get('snr_threshold',
+                                                   legacy.get('snr_threshold', PYBDSF_SNR_THRESHOLD))),
+                'overwrite': section.get('overwrite', legacy.get('overwrite', False)),
+                'parallel': section.get('parallel', legacy.get('parallel', True))}
+    if settings['method'] not in EXTRACTION_METHODS:
+        raise ValueError(f"EXTRACTION.method must be one of {EXTRACTION_METHODS}, got {settings['method']!r}")
+    return settings
 
 
 def column_index(name):
@@ -284,7 +305,7 @@ def parse_phase_center(phase_center):
 # SYSTEM RESOURCES
 # ============================================================================
 
-def get_system_resources(memory_threshold=0.5):
+def get_system_resources(memory_threshold=0.75):
     """
     Detect CPU, memory and disk resources and log a summary.
 

@@ -1,24 +1,32 @@
 """
 AstKAT source extraction.
 
-Runs PyBDSF on every epoch image and on the deep image, records the
-observation properties of each epoch, and sets the project phase centre in
-astkat.yaml from the image headers.
+Runs the source finder chosen by EXTRACTION.method, PyBDSF ('pybdsf') or the
+AstKAT finder ('astkat', finder.py), on every epoch image and on the deep image,
+in parallel as cores and memory allow (run_extractions); records the
+observation properties of each epoch; and sets the project phase centre in
+astkat.yaml from the image headers. Both finders write the same FITS source
+list (PyBDSF's columns), so the later steps do not depend on the choice.
 
 Usage
     python extraction.py
 
 Writes
-    pybdsf_files/catalog_{DATE-OBS}_{project}.fits   one source list per epoch
+    pybdsf_files/catalog_{DATE-OBS}_{project}.fits   one source list per epoch (either finder)
     pybdsf_files/catalog_deep_{project}.fits         source list of the deep image
     results/observation_properties.json              per-epoch metadata, in time order
 """
 
 import csv
 import json
+import multiprocessing
+import os
+import resource
 import sys
 import re
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 
 import yaml
@@ -26,9 +34,18 @@ from astropy.coordinates import Angle, SkyCoord
 from astropy.io import fits
 
 try:
-    from .utils import msg, title, remove_observation_properties_entries, is_simulated
+    from .utils import (msg, title, remove_observation_properties_entries, is_simulated, load_system_resources,
+                        extraction_settings)
+    from .finder import extract_image
 except ImportError:
-    from utils import msg, title, remove_observation_properties_entries, is_simulated
+    from utils import (msg, title, remove_observation_properties_entries, is_simulated, load_system_resources,
+                       extraction_settings)
+    from finder import extract_image
+
+try:
+    from threadpoolctl import threadpool_limits   # caps the AstKAT finder's BLAS threads in a parallel worker
+except ImportError:
+    threadpool_limits = None
 
 # PyBDSF's Gaussian fitter reports hitting its evaluation limit on some islands; harmless here.
 warnings.filterwarnings("ignore", message=r"Number of calls to function has reached maxfev",
@@ -39,12 +56,14 @@ CONFIG_FILE = Path('astkat_files') / 'astkat.yaml'
 CATALOG_DIR = Path('pybdsf_files')
 RESULTS_DIR = Path('results')
 
-DEEP_SNR_THRESHOLD = 7.0        # PyBDSF thresh_pix for the deep image, as THRESHOLDS.snr_threshold keeps
+DEEP_SNR_THRESHOLD = 7.0        # detection threshold for the deep image (either finder), as THRESHOLDS.snr_threshold
+                                # ... keeps
 DEEP_ISLAND_THRESHOLD = 5.0     # PyBDSF thresh_isl for the deep image; high, so faint wings do not join neighbours
 DEEP_GROUP_BY_ISLAND = False    # deep image: each source its own entry, not one per island at the flux centroid
 DEEP_FIX_TO_BEAM = False        # deep image: Gaussian shapes fitted, as the stacked PSF need not match the header beam
 DEEP_RMS_FACTOR = 0.25          # a fixed BOOKKEEPING.rms is scaled by this for the deep image
 PHASE_CENTRE_TOLERANCE_ARCSEC = 1e-3
+MEMORY_HEADROOM = 1.5           # parallel images are budgeted this times the first image's measured peak memory
 
 
 # ============================================================================
@@ -195,7 +214,7 @@ def remove_failed_epoch(image_path, results_dir=RESULTS_DIR):
     """
     remove_observation_properties_entries(Path(results_dir) / 'observation_properties.json',
                                           image_identifiers_to_remove=[Path(image_path).name],
-                                          reason="PyBDSF extraction failed")
+                                          reason="source extraction failed")
 
     match = re.search(r'(\d+)(?=\.fits$)', Path(image_path).name)
     csv_path = Path(image_path).parent / 'per_epoch_offsets.csv'
@@ -213,95 +232,223 @@ def remove_failed_epoch(image_path, results_dir=RESULTS_DIR):
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(kept)
-    msg(f"Removed epoch {epoch_index} from {csv_path.name} (PyBDSF extraction failed)")
+    msg(f"Removed epoch {epoch_index} from {csv_path.name} (source extraction failed)")
 
 
 # ============================================================================
 # SOURCE EXTRACTION
 # ============================================================================
 
-def run_pybdsf(image_path, config, output_dir=CATALOG_DIR, overwrite=False, deep=False):
-    """
-    Run PyBDSF on one image and save its source list as a FITS catalogue.
+def catalogue_path(image_path, config, deep=False, output_dir=CATALOG_DIR):
+    """The catalogue either finder writes for an image."""
+    project_name = config['BOOKKEEPING'].get('project_name', 'astkat')
+    if deep:
+        return Path(output_dir) / f'catalog_deep_{project_name}.fits'
+    obs_isot = fits.getheader(image_path).get('DATE-OBS', 'unknown')
+    return Path(output_dir) / f'catalog_{obs_isot}_{project_name}.fits'
 
-    Uses the PYBDSF section of astkat.yaml. The deep image uses
-    DEEP_SNR_THRESHOLD, DEEP_ISLAND_THRESHOLD and DEEP_GROUP_BY_ISLAND
-    instead: its round, wide stacked beam and low noise join neighbouring
-    sources into one island, and grouping by island would place the
-    reference of each at the island's flux centroid. A fixed
-    BOOKKEEPING.rms replaces PyBDSF's noise map (scaled by DEEP_RMS_FACTOR
-    for the deep image); in a simulated project an epoch image's own NOISE
-    header, the unit rms times its flux scale, takes its place.
+
+def fixed_rms(image_path, config, deep=False):
+    """
+    The fixed rms that replaces a finder's measured noise, or None to measure it.
+
+    BOOKKEEPING.rms, scaled by DEEP_RMS_FACTOR for the deep image; in a simulated project an epoch image's own
+    NOISE header, the unit rms times its flux scale, takes its place.
+    """
+    rms = config['BOOKKEEPING'].get('rms', False)
+    if rms is False:
+        return None
+    if deep:
+        return rms * DEEP_RMS_FACTOR
+    noise = fits.getheader(image_path).get('NOISE') if is_simulated(config) else None
+    return float(noise) if noise is not None else rms
+
+
+def run_pybdsf(image_path, config, output_file, deep=False, ncores=None, log=msg):
+    """
+    PyBDSF on one image, its source list saved as a FITS catalogue.
+
+    Uses the PYBDSF section of astkat.yaml and EXTRACTION.snr_threshold. The deep image uses
+    DEEP_SNR_THRESHOLD, DEEP_ISLAND_THRESHOLD and DEEP_GROUP_BY_ISLAND instead: its round, wide stacked beam
+    and low noise join neighbouring sources into one island, and grouping by island would place the reference
+    of each at the island's flux centroid. A fixed rms (fixed_rms) replaces PyBDSF's noise map.
 
     Parameters
     ----------
     image_path : str
     config : dict
         Parsed astkat.yaml.
-    output_dir : str or Path
-    overwrite : bool
-        Re-run even if the catalogue exists.
+    output_file : Path
     deep : bool
         The image is the deep image.
+    ncores : int or None
+        Cores for PyBDSF's own Gaussian fitting; None leaves PyBDSF's default.
+    log : callable
+        Takes each log line.
+    """
+    pybdsf = config.get('PYBDSF', {})
+    thresh_pix = DEEP_SNR_THRESHOLD if deep else extraction_settings(config)['snr_threshold']
+    thresh_isl = DEEP_ISLAND_THRESHOLD if deep else pybdsf['thresh_isl']
+    fix_to_beam = DEEP_FIX_TO_BEAM if deep else pybdsf.get('fix_to_beam', True)
+    extra = dict(pybdsf.get('zargs') or {})
+    if ncores is not None:
+        extra.setdefault('ncores', ncores)   # PYBDSF.zargs ncores, if set, wins
+    rms = fixed_rms(image_path, config, deep)
+    if rms is not None:
+        extra['rms_value'], extra['rms_map'] = rms, False
+
+    log(f"PyBDSF on {Path(image_path).name}: thresh_pix={thresh_pix}, thresh_isl={thresh_isl}, "
+        f"group_by_isl={DEEP_GROUP_BY_ISLAND if deep else True}, fix_to_beam={fix_to_beam}"
+        + (f", extra arguments {extra}" if extra else ""))
+    import bdsf
+    img = bdsf.process_image(image_path,
+                             thresh_pix=thresh_pix,
+                             thresh_isl=thresh_isl,
+                             fix_to_beam=fix_to_beam,
+                             group_by_isl=DEEP_GROUP_BY_ISLAND if deep else True,
+                             flag_maxsize_fwhm=pybdsf.get('flag_maxsize_fwhm', 0.1),
+                             **extra)
+    img.write_catalog(format='fits', catalog_type='srl', outfile=str(output_file), clobber=True)
+
+
+def run_finder(image_path, config, output_file, deep=False, ncores=None, log=msg):
+    """
+    The AstKAT finder on one image, its source list saved as a FITS catalogue with PyBDSF's columns.
+
+    Uses the FINDER section of astkat.yaml and EXTRACTION.snr_threshold (DEEP_SNR_THRESHOLD for the deep image;
+    the finder separates neighbours by curvature, so it needs no deep island threshold), and fixed_rms. Arguments
+    as run_pybdsf; ncores caps the BLAS threads.
+    """
+    threshold = DEEP_SNR_THRESHOLD if deep else extraction_settings(config)['snr_threshold']
+    options = config.get('FINDER') or {}
+    log(f"AstKAT finder on {Path(image_path).name}: snr_threshold={threshold}"
+        + "".join(f", {k}={v}" for k, v in options.items()))
+    with threadpool_limits(ncores) if ncores and threadpool_limits else nullcontext():
+        extract_image(image_path, output_file, threshold, options, fixed_rms(image_path, config, deep), log)
+
+
+def extract(image_path, config, overwrite=False, deep=False, ncores=None, log=msg):
+    """
+    The source finder of EXTRACTION.method on one image.
+
+    Parameters
+    ----------
+    image_path : str
+    config : dict
+    overwrite : bool
+        Re-run even if the catalogue exists.
+    deep, ncores, log
+        As run_pybdsf.
 
     Returns
     -------
     bool
         True on success or when an existing catalogue is kept.
     """
-    pybdsf = config.get('PYBDSF', {})
-    project_name = config['BOOKKEEPING'].get('project_name', 'astkat')
+    method = extraction_settings(config)['method']
     image_name = Path(image_path).name
-
-    if deep:
-        output_file = Path(output_dir) / f'catalog_deep_{project_name}.fits'
-    else:
-        obs_isot = fits.getheader(image_path).get('DATE-OBS', 'unknown')
-        output_file = Path(output_dir) / f'catalog_{obs_isot}_{project_name}.fits'
+    output_file = catalogue_path(image_path, config, deep)
     if output_file.exists() and not overwrite:
-        msg(f"Catalogue exists for {image_name}; skipped (PYBDSF.overwrite is false)")
+        log(f"Catalogue exists for {image_name}; skipped (EXTRACTION.overwrite is false)")
         return True
-
-    thresh_pix = DEEP_SNR_THRESHOLD if deep else pybdsf['snr_threshold']
-    thresh_isl = DEEP_ISLAND_THRESHOLD if deep else pybdsf['thresh_isl']
-    fix_to_beam = DEEP_FIX_TO_BEAM if deep else pybdsf.get('fix_to_beam', True)
-    extra = dict(pybdsf.get('zargs') or {})
-    rms = config['BOOKKEEPING'].get('rms', False)
-    if rms is not False:
-        noise = None if deep or not is_simulated(config) else fits.getheader(image_path).get('NOISE')
-        extra['rms_value'] = rms * DEEP_RMS_FACTOR if deep else (float(noise) if noise is not None else rms)
-        extra['rms_map'] = False
-
-    msg(f"PyBDSF on {image_name}: thresh_pix={thresh_pix}, thresh_isl={thresh_isl}, "
-        f"group_by_isl={DEEP_GROUP_BY_ISLAND if deep else True}, fix_to_beam={fix_to_beam}"
-        + (f", extra arguments {extra}" if extra else ""))
     try:
-        import bdsf
-        img = bdsf.process_image(image_path,
-                                 thresh_pix=thresh_pix,
-                                 thresh_isl=thresh_isl,
-                                 fix_to_beam=fix_to_beam,
-                                 group_by_isl=DEEP_GROUP_BY_ISLAND if deep else True,
-                                 flag_maxsize_fwhm=pybdsf.get('flag_maxsize_fwhm', 0.1),
-                                 **extra)
-        img.write_catalog(format='fits', catalog_type='srl', outfile=str(output_file), clobber=True)
+        (run_finder if method == 'astkat' else run_pybdsf)(image_path, config, output_file, deep, ncores, log)
     except Exception as e:
-        msg(f"PyBDSF failed on {image_name}: {e}")
+        log(f"{'AstKAT finder' if method == 'astkat' else 'PyBDSF'} failed on {image_name}: {e}")
         return False
-
-    msg(f"Saved catalogue: {output_file}")
+    log(f"Saved catalogue: {output_file}")
     return True
+
+
+def _extract_task(image_path, config, deep, ncores):
+    """extract in a worker: image_path, its result, its log lines and the worker's peak memory (GB, Linux kB)."""
+    lines = []
+    ok = extract(image_path, config, overwrite=True, deep=deep, ncores=ncores, log=lines.append)
+    return image_path, ok, lines, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024 ** 2
+
+
+def run_extractions(jobs, config, overwrite, resources):
+    """
+    The source finder on every image: the first alone to measure its peak memory, then the rest in parallel.
+
+    Images with a catalogue already are skipped first (unless overwrite).
+    With EXTRACTION.parallel false (low-memory machines) the rest run one at a
+    time in this process. Otherwise they run in spawned workers with
+    OMP_NUM_THREADS=1: the first alone with every core for its fitting
+    (PyBDSF's cores, or the finder's BLAS threads), then as many workers as
+    cores and usable memory /
+    (MEMORY_HEADROOM x its peak) allow, each with the cores left over; one
+    worker when memory allows no more.
+
+    Parameters
+    ----------
+    jobs : list of (str, bool)
+        Image path and whether it is the deep image.
+    config : dict
+    overwrite : bool
+    resources : dict
+        From load_system_resources.
+
+    Returns
+    -------
+    dict of str to bool
+        Each image's extract result.
+    """
+    results, total = {}, len(jobs)
+    for image, deep in jobs:
+        if not overwrite and catalogue_path(image, config, deep).exists():
+            msg(f"Catalogue exists for {Path(image).name}; skipped (EXTRACTION.overwrite is false)")
+            results[image] = True
+    jobs = [job for job in jobs if job[0] not in results]
+    if not extraction_settings(config)['parallel']:
+        # Low-memory machines: one image at a time in this process, fitting on the finder's default cores
+        for image, deep in jobs:
+            msg("")
+            msg(f"({len(results) + 1}/{total}) {image}")
+            results[image] = extract(image, config, overwrite=True, deep=deep)
+        return results
+    if not jobs:
+        return results
+
+    def run(pool_jobs, n_workers, ncores):
+        peak = 0.0
+        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+            futures = [pool.submit(_extract_task, image, config, deep, ncores) for image, deep in pool_jobs]
+            for future in as_completed(futures):
+                image, ok, lines, peak_gb = future.result()
+                msg("")
+                msg(f"({len(results) + 1}/{total}) {image}")
+                for line in lines:
+                    msg(line)
+                msg(f"Peak memory {peak_gb:.2f} GB")
+                results[image], peak = ok, max(peak, peak_gb)
+        return peak
+
+    cores = resources['optimal_processes_cpu']
+    os.environ['OMP_NUM_THREADS'] = '1'   # inherited by spawned workers before they import numpy
+    peak = run(jobs[:1], 1, cores)
+    if len(jobs) > 1:
+        n_workers = max(1, min(cores, int(resources['usable_memory_gb'] / (MEMORY_HEADROOM * peak)), len(jobs) - 1))
+        msg("")
+        msg(f"Remaining {len(jobs) - 1} images on {n_workers} process(es), {max(1, cores // n_workers)} core(s) each "
+            f"for fitting: {resources['usable_memory_gb']:.1f} GB usable, {peak:.2f} GB per image")
+        run(jobs[1:], n_workers, max(1, cores // n_workers))
+    return results
 
 
 def extract_sources_from_images():
     """Extract sources from every epoch image and the deep image of the project."""
     title("AstKAT source extraction")
-    try:
-        import bdsf  # noqa: F401  loaded here so the other steps run without PyBDSF installed
-    except ImportError:
-        sys.exit("PyBDSF is not installed; install it with: pip install 'astkat[extraction]' (see README)")
     with open(CONFIG_FILE, 'r') as f:
         config = yaml.safe_load(f)
+    settings = extraction_settings(config)
+    if settings['method'] == 'pybdsf':
+        try:
+            import bdsf  # noqa: F401  loaded here so the other steps run without PyBDSF installed
+        except ImportError:
+            sys.exit("PyBDSF is not installed; install it with: pip install 'astkat[extraction]' (see README), "
+                     "or set EXTRACTION.method to 'astkat' for AstKAT's own finder")
+    msg(f"Source finder: {'AstKAT finder' if settings['method'] == 'astkat' else 'PyBDSF'} (EXTRACTION.method)")
     for d in (CATALOG_DIR, RESULTS_DIR):
         if not d.exists():
             raise FileNotFoundError(f"Directory {d} not found; run initialise.py first")
@@ -314,23 +461,15 @@ def extract_sources_from_images():
     # Per-epoch times, beams and pixel sizes, in time order to line up with the catalogue epochs.
     obs_file = write_observation_properties(epoch_images)
 
-    overwrite = config.get('PYBDSF', {}).get('overwrite', False)
-    n_ok = 0
-    for i, image in enumerate(epoch_images, 1):
-        msg("")
-        msg(f"({i}/{len(epoch_images)}) {image}")
-        if run_pybdsf(image, config, overwrite=overwrite):
-            n_ok += 1
-        else:
+    # Every epoch, and the deep image with its own thresholds (it becomes the matching reference), in parallel
+    overwrite = settings['overwrite']
+    jobs = [(image, False) for image in epoch_images] + ([(deep_image, True)] if deep_image else [])
+    results = run_extractions(jobs, config, overwrite, load_system_resources())
+    n_ok = sum(results.values())
+    for image in epoch_images:
+        if not results[image]:
             # A failed epoch is dropped from the bookkeeping so the epoch lists stay aligned.
             remove_failed_epoch(image)
-
-    # The deep image is extracted with its own thresholds; it becomes the matching reference.
-    if deep_image:
-        msg("")
-        msg(f"Deep image {deep_image}")
-        if run_pybdsf(deep_image, config, overwrite=overwrite, deep=True):
-            n_ok += 1
 
     title("AstKAT extraction complete")
     msg(f"  Successful extractions: {n_ok}/{len(epoch_images) + (1 if deep_image else 0)}")

@@ -1,10 +1,12 @@
 """
 AstKAT catalogue conversion.
 
-Converts each PyBDSF source list to JSON with its epoch's restoring beam and,
-per source, the quantities matching.py's per-source tests use: the Gaussian
-total flux over the peak, the fitted axes over the beam's and the S_Code (an
-index into utils.S_CODES). Epoch catalogues keep every detection, since
+Converts each source list (PyBDSF's, or the AstKAT finder's in PyBDSF's
+columns) to JSON with its epoch's restoring beam and, per source, the
+quantities matching.py's per-source tests use: the Gaussian total flux over
+the peak, the fitted axes over the beam's, the S_Code (an index into
+utils.S_CODES) and, from the AstKAT finder only, the size test Chi2_size
+(NaN otherwise). Epoch catalogues keep every detection, since
 matching.py tests each source on its medians over epochs and noise in one
 epoch should never remove a detection. The deep catalogue, which supplies the
 reference source list, keeps only sources at or above THRESHOLDS.snr_threshold.
@@ -93,6 +95,8 @@ def convert_catalog(cat_file, beam, snr_threshold=None):
         'maj_ratio': (data['Maj'][mask] / beam[0]).tolist(),
         'min_ratio': (data['Min'][mask] / beam[1]).tolist(),
         's_code': [S_CODES.index(code.strip()) for code in data['S_Code'][mask]],
+        'size_chi2': (data['Chi2_size'][mask].tolist() if 'Chi2_size' in data.columns.names
+                      else [float('nan')] * n_kept),
     }
     out_file = OUTPUT_DIR / f"filtered_{cat_file.stem}.json"
     with open(out_file, 'w') as f:

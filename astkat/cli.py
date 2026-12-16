@@ -20,7 +20,7 @@ import sys
 # subcommand: (module, entry function, one-line help)
 COMMANDS = {
     'init':     ('initialise', 'initialise_project', 'Create a project: directories, astkat.yaml and the deep image'),
-    'extract':  ('extraction', 'extract_sources_from_images', 'Find sources in every epoch with PyBDSF'),
+    'extract':  ('extraction', 'extract_sources_from_images', 'Find sources in every epoch (PyBDSF or AstKAT)'),
     'filter':   ('filtering', 'main', 'Keep point sources'),
     'match':    ('matching', 'main', 'Cross-match sources between epochs'),
     'fit':      ('fit', 'main', 'Joint astrometric fit'),

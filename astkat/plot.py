@@ -1580,3 +1580,106 @@ def offsets_figures(offsets):
         truth_sources_figure(offsets)
         completeness_figure(offsets)
     msg(f"Offsets figures written to {PLOTS_DIR}/")
+
+
+# ============================================================================
+# GAUSSIAN FITS
+# ============================================================================
+
+def fit_cutout_figure(stem, data, model, used, inside, x_lo, y_lo, fitted, beam,
+                      panels=('data', 'model', 'residual'), wcs=None, flux_scale=1e3, flux_label=r'mJy beam$^{-1}$'):
+    """
+    Cutout of a Gaussian fit: any of the data (with each fitted Gaussian's FWHM ellipse and centre), the model and
+    the residual, side by side, saved as plots/{stem}.
+
+    The fit window is outlined (dashed) and pixels in it the fit left out are shaded grey. Data and model share one
+    colour scale, set by the pixels used; the residual has its own, symmetric about zero over the whole cutout. The
+    restoring beam is drawn in the lower left. Axes are offsets from the first Gaussian's centre: in arcsec with right
+    ascension increasing to the left when there is a WCS, otherwise in pixels.
+
+    Parameters
+    ----------
+    stem : str
+    data, model : ndarray, shape (ny, nx)
+        The cutout and the fitted model over it.
+    used, inside : ndarray of bool, shape (ny, nx)
+        Pixels the fit used, and the fit window.
+    x_lo, y_lo : int
+        The cutout's corner in the image, pixels.
+    fitted : dict of ndarray
+        x, y, fwhm_major, fwhm_minor (pixels) and pa (deg East of North) of each Gaussian.
+    beam : tuple
+        (bmaj, bmin) in pixels and bpa in degrees East of North.
+    panels : tuple of str
+        Any of 'data', 'model', 'residual', in order.
+    wcs : astropy WCS or None
+    flux_scale, flux_label : float, str
+        Image units times flux_scale, and their label.
+    """
+    try:
+        from .gaussfit import beam_covariance
+    except ImportError:
+        from gaussfit import beam_covariance
+    from astropy.wcs.utils import proj_plane_pixel_scales
+
+    unknown = set(panels) - {'data', 'model', 'residual'}
+    if unknown or not panels:
+        raise ValueError(f"panels must be some of 'data', 'model', 'residual', got {panels}")
+    set_style()
+    ny, nx = data.shape
+    x0, y0 = fitted['x'][0], fitted['y'][0]
+    scale = None if wcs is None else proj_plane_pixel_scales(wcs.celestial)[1] * 3600.0
+
+    def to_axes(px, py):
+        # Image pixels to plotted offsets: arcsec with RA increasing to the left (x is West), or pixels
+        return (-(px - x0) * scale, (py - y0) * scale) if scale else (px - x0, py - y0)
+
+    def contour(fwhm_major, fwhm_minor, pa):
+        # Pixel offsets of the FWHM contour, d^T C^-1 d = 2 ln 2
+        values, vectors = np.linalg.eigh(beam_covariance(fwhm_major, fwhm_minor, pa))
+        t = np.linspace(0.0, 2.0 * np.pi, 100)
+        return vectors @ (np.sqrt(2.0 * np.log(2.0) * values)[:, None] * np.stack([np.cos(t), np.sin(t)]))
+
+    left, bottom = to_axes(x_lo - 0.5, y_lo - 0.5)
+    right, top = to_axes(x_lo + nx - 0.5, y_lo + ny - 0.5)
+    extent = (left, right, bottom, top)
+    images = {'data': data, 'model': model, 'residual': data - model}
+    shared = np.concatenate([data[used], model[used]]) * flux_scale
+    low = np.percentile(shared, 1)
+    spread = np.percentile(np.abs(images['residual']), 99.5) * flux_scale     # the whole cutout
+    limits = {'data': (low, shared.max()), 'model': (low, shared.max()), 'residual': (-spread, spread)}
+    names = {'data': 'Data', 'model': 'Model', 'residual': 'Residual'}
+    excluded = np.ma.masked_where(used | ~inside, np.ones_like(data))
+    rows, cols = np.nonzero(inside)
+    x_edges, y_edges = x_lo + cols.min() - 0.5, y_lo + rows.min() - 0.5              # the fit window's outline
+    x_far, y_far = x_lo + cols.max() + 0.5, y_lo + rows.max() + 0.5
+    box_x = np.array([x_edges, x_far, x_far, x_edges, x_edges])
+    box_y = np.array([y_edges, y_edges, y_far, y_far, y_edges])
+    beam_outline = contour(*beam)
+    beam_x = x_lo + 1.0 - beam_outline[0].min() + beam_outline[0]       # touching the lower-left corner, 1 pixel in
+    beam_y = y_lo + 1.0 - beam_outline[1].min() + beam_outline[1]
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(3.3 * len(panels), 3.8), squeeze=False)
+    for ax, panel in zip(axes[0], panels):
+        ink = 'black' if panel == 'residual' else 'white'
+        im = ax.imshow(images[panel] * flux_scale, origin='lower', extent=extent, interpolation='nearest',
+                       cmap='RdBu_r' if panel == 'residual' else 'magma', vmin=limits[panel][0], vmax=limits[panel][1])
+        ax.imshow(excluded, origin='lower', extent=extent, cmap=ListedColormap(['0.6']), alpha=0.7,
+                  interpolation='nearest')
+        fig.colorbar(im, ax=ax, location='top', fraction=0.05, pad=0.02, label=flux_label)
+        ax.plot(*to_axes(box_x, box_y), '--', color=ink, lw=0.8)
+        if panel == 'data':
+            for i in range(len(fitted['x'])):
+                outline = contour(fitted['fwhm_major'][i], fitted['fwhm_minor'][i], fitted['pa'][i])
+                ax.plot(*to_axes(fitted['x'][i] + outline[0], fitted['y'][i] + outline[1]), color='white', lw=1.2)
+                ax.plot(*to_axes(fitted['x'][i], fitted['y'][i]), '+', color='white', ms=8, mew=1.2)
+        ax.fill(*to_axes(beam_x, beam_y), facecolor='none', edgecolor=ink, hatch='////', lw=1.0)
+        ax.text(0.04, 0.96, names[panel], transform=ax.transAxes, va='top', ha='left', color=ink)
+        ax.set_xlim(left, right)
+        ax.set_ylim(bottom, top)
+        ax.set_xlabel(r'$\Delta\alpha$ (arcsec)' if scale else r'$\Delta x$ (pixels)')
+    axes[0, 0].set_ylabel(r'$\Delta\delta$ (arcsec)' if scale else r'$\Delta y$ (pixels)')
+    for ax in axes[0, 1:]:
+        ax.set_yticklabels([])
+    fig.tight_layout()
+    save_figure(fig, stem)

@@ -55,6 +55,7 @@ REFINE_TIGHTNESS = 2.0          # a refined reference's matches may scatter at m
 REFINE_FLOOR = 0.05             # ... which has this floor per axis, in beam sigma (epoch shifts, systematic floor)
 REFINE_MERGE_BMIN = 0.25        # refined references closer than this many BMIN are one source seen twice
 FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
+SIZE_CHI2_FLOOR = 1e-3          # the size metric's log is taken of at least this
 
 
 def load_json(path):
@@ -120,7 +121,7 @@ def epoch_table(cat, phase_centre):
         'bmaj_deg': cat['beam_bmaj_deg'], 'bmin_deg': cat['beam_bmin_deg'], 'bpa_deg': cat['beam_bpa_deg'],
         'freq_Hz': cat['freq_Hz'],
         'flux_ratio': cat['flux_ratio'], 'maj_ratio': cat['maj_ratio'], 'min_ratio': cat['min_ratio'],
-        's_code': cat['s_code'],
+        's_code': cat['s_code'], 'size_chi2': cat.get('size_chi2', [np.nan] * len(peak)),
     }
     return np.column_stack([values[name] for name in CATALOG_COLUMNS])
 
@@ -412,6 +413,44 @@ def snr_counts(snr, edges=SELECTION_SNR_EDGES):
     return list(np.histogram(snr, bins=edges)[0]) + [snr.size]
 
 
+def size_clip(metric, use, n_sigma, iterations=10):
+    """
+    One-sided, relative clip of the sources' size metric (log of the median size chi2 over epochs).
+
+    The size test is against each epoch's effective beam, so a point source's chi2 follows roughly chi2_3 at any
+    SNR while a resolved one's grows with SNR. Sources are compared with the population rather than with a fixed
+    cut: the median and robust scatter (1.4826 MAD) of the metric are taken over the sources not yet clipped,
+    those above median + n_sigma scatter are clipped, and this repeats until nothing changes. Nothing is clipped
+    on the low side.
+
+    Parameters
+    ----------
+    metric : ndarray, shape (n_sources,)
+    use : ndarray of bool
+        Sources taking part; the rest pass.
+    n_sigma : float
+
+    Returns
+    -------
+    passed : ndarray of bool
+    centre, spread : float
+        The final median and robust scatter.
+    """
+    passed = np.ones(len(metric), dtype=bool)
+    centre = spread = np.nan
+    for _ in range(iterations):
+        values = metric[use & passed]
+        if len(values) < 3:
+            break
+        centre = np.median(values)
+        spread = 1.4826 * np.median(np.abs(values - centre))
+        clipped = use & (metric > centre + n_sigma * spread)
+        if np.array_equal(~clipped, passed):
+            break
+        passed = ~clipped
+    return passed, centre, spread
+
+
 def select_sources(catalog, thresholds, tolerance, radius):
     """
     Keep sources detected in enough epochs that are point-like, mostly single Gaussians and not variable.
@@ -424,7 +463,8 @@ def select_sources(catalog, thresholds, tolerance, radius):
     medians over its detections satisfy |Gaussian total flux / peak - 1| <
     flux_threshold and |axis / beam axis - 1| < size_threshold on both axes;
     testing medians, not single epochs, keeps every detection of a point
-    source however noisy. At least single_fraction of its detections must
+    source however noisy. With the AstKAT finder's catalogues, which carry
+    its size test, that test replaces these: see size_clip. At least single_fraction of its detections must
     have PyBDSF S_Code S (one Gaussian alone in its island); a source mostly
     C or M is blended or structured, which can displace even its S epochs.
     Its variability significance must lie below variability_threshold;
@@ -482,17 +522,30 @@ def select_sources(catalog, thresholds, tolerance, radius):
         ambiguous = np.sum(code == AMBIGUOUS, axis=1) / np.sum(np.isfinite(code), axis=1)
     remove(f"Unblended (A <= {ambiguous_fraction * 100:.0f}%)", ambiguous <= ambiguous_fraction)
 
-    flux_threshold, size_threshold = float(thresholds['flux_threshold']), float(thresholds['size_threshold'])
-    with np.errstate(all='ignore'):
-        median = {name: bn.nanmedian(catalog[:, :, column_index(name)], axis=1)
-                  for name in ('flux_ratio', 'maj_ratio', 'min_ratio')}
-    fails = {'flux ratio': ~(np.abs(median['flux_ratio'] - 1.0) < flux_threshold),
-             'major': ~(np.abs(median['maj_ratio'] - 1.0) < size_threshold),
-             'minor': ~(np.abs(median['min_ratio'] - 1.0) < size_threshold)}
-    removed = remove("Point-like (medians)", ~(fails['flux ratio'] | fails['major'] | fails['minor']))
-    notes.append("Point-like failures: " + ", ".join(f"{name} {int((removed & fail).sum())}"
-                                                     for name, fail in fails.items())
-                 + f"; neighbour < {NEIGHBOUR_BEAMS:g} beams: {int((removed & neighbour).sum())}")
+    size = catalog[:, :, column_index('size_chi2')]
+    if np.isfinite(size).any():
+        # AstKAT finder: each source's median size test over its epochs, against each epoch's effective beam,
+        # clipped on the high side only, relative to the population (size_clip)
+        n_sigma = float(thresholds.get('size_clip_sigma', 3.0))
+        with np.errstate(all='ignore'):
+            metric = np.log(np.maximum(bn.nanmedian(size, axis=1), SIZE_CHI2_FLOOR))
+        compact, centre, spread = size_clip(metric, keep & np.isfinite(metric), n_sigma)
+        removed = remove(f"Compact (size chi2 clip, {n_sigma:g} sigma)", compact)
+        notes.append(f"Size clip: median size chi2 of the sources {np.exp(centre):.2f}, robust scatter of its log "
+                     f"{spread:.2f}, sources above {np.exp(centre + n_sigma * spread):.1f} removed; neighbour "
+                     f"< {NEIGHBOUR_BEAMS:g} beams: {int((removed & neighbour).sum())}")
+    else:
+        flux_threshold, size_threshold = float(thresholds['flux_threshold']), float(thresholds['size_threshold'])
+        with np.errstate(all='ignore'):
+            median = {name: bn.nanmedian(catalog[:, :, column_index(name)], axis=1)
+                      for name in ('flux_ratio', 'maj_ratio', 'min_ratio')}
+        fails = {'flux ratio': ~(np.abs(median['flux_ratio'] - 1.0) < flux_threshold),
+                 'major': ~(np.abs(median['maj_ratio'] - 1.0) < size_threshold),
+                 'minor': ~(np.abs(median['min_ratio'] - 1.0) < size_threshold)}
+        removed = remove("Point-like (medians)", ~(fails['flux ratio'] | fails['major'] | fails['minor']))
+        notes.append("Point-like failures: " + ", ".join(f"{name} {int((removed & fail).sum())}"
+                                                         for name, fail in fails.items())
+                     + f"; neighbour < {NEIGHBOUR_BEAMS:g} beams: {int((removed & neighbour).sum())}")
 
     single_fraction = float(thresholds['single_fraction'])
     with np.errstate(all='ignore'):

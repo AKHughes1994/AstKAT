@@ -47,13 +47,13 @@ from scipy.stats import chi2 as chi2_distribution, norm
 
 try:
     from .utils import (msg, title, parse_phase_center, column_index, CATALOG_COLUMNS, S_CODES, AMBIGUOUS,
-                        epoch_frequencies, frequency_bands, DEFAULT_SEED,
+                        epoch_frequencies, frequency_bands, DEFAULT_SEED, extraction_settings,
                         apply_aberration_correction_from_config, load_epoch_times, is_simulated,
                         aberration_scale, observatory_location, SIMULATION_TRUTH_FILE, ARCSEC_PER_RAD,
                         tangent_plane_arcsec)
 except ImportError:
     from utils import (msg, title, parse_phase_center, column_index, CATALOG_COLUMNS, S_CODES, AMBIGUOUS,
-                       epoch_frequencies, frequency_bands, DEFAULT_SEED,
+                       epoch_frequencies, frequency_bands, DEFAULT_SEED, extraction_settings,
                        apply_aberration_correction_from_config, load_epoch_times, is_simulated,
                        aberration_scale, observatory_location, SIMULATION_TRUTH_FILE, ARCSEC_PER_RAD,
                        tangent_plane_arcsec)
@@ -192,8 +192,12 @@ def load_catalog(config, results_dir=RESULTS_DIR):
         raise FileNotFoundError(f"{path} not found; run matching.py first")
     with np.load(path) as npz:
         catalog, columns = npz['data'], [str(c) for c in npz['columns']]
-    if tuple(columns) != CATALOG_COLUMNS:
+    if tuple(columns) != CATALOG_COLUMNS[:len(columns)]:
         raise ValueError(f"{path} has columns {columns}; expected {list(CATALOG_COLUMNS)}")
+    if len(columns) < len(CATALOG_COLUMNS):
+        # An older matched catalogue: the columns added since are not measured
+        missing = np.full(catalog.shape[:2] + (len(CATALOG_COLUMNS) - len(columns),), np.nan)
+        catalog = np.concatenate([catalog, missing], axis=2)
     msg(f"Loaded {path}: {catalog.shape[0]} sources x {catalog.shape[1]} epochs")
 
     catalog, aberration_info = apply_aberration_correction_from_config(catalog, config, results_dir)
@@ -841,9 +845,9 @@ def build_model(data, config):
         opts['peak_noise_start'] = measured_peak_noise(config)
     if opts['fit_flux'] and opts['detect_threshold'] >= opts['detection'][0]:
         raise ValueError("MCMC.detection_censor_snr must lie below MCMC.flux_censor_snr")
-    if opts['fit_flux'] and opts['detection'][0] < float(config['PYBDSF']['snr_threshold']) + CENSOR_MARGIN:
-        raise ValueError(f"MCMC.flux_censor_snr must lie at least {CENSOR_MARGIN} above PYBDSF.snr_threshold, "
-                         f"so PyBDSF detects every source whose peak passes it")
+    if opts['fit_flux'] and opts['detection'][0] < extraction_settings(config)['snr_threshold'] + CENSOR_MARGIN:
+        raise ValueError(f"MCMC.flux_censor_snr must lie at least {CENSOR_MARGIN} above EXTRACTION.snr_threshold, "
+                         f"so the source finder detects every source whose peak passes it")
     with pm.Model() as model:
         params = build_priors(data, config['PRIORS'], opts)
         add_likelihood(data, params, opts)

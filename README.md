@@ -4,6 +4,36 @@ Astrometric calibration for multi-epoch radio images.
 
 AstKAT finds the sources common to a set of epoch images and fits all of their positions at once. It measures how far each epoch is shifted and how large the position errors really are. You then use the per-epoch shifts to correct the positions of a target, such as a moving jet knot, and get honest uncertainties on them.
 
+## The model
+
+Every detection $i$, of source $j$ in epoch $e$, is fitted at once as
+
+$$\mathbf{x}_i = \boldsymbol{\mu}_j + \boldsymbol{\tau}_e + \mathbf{n}_i ,$$
+
+where $\boldsymbol{\mu}_j$ is the source's true position and $\boldsymbol{\tau}_e$ the epoch's translation (the translations sum to zero, so the frame is set by the sources). Along each axis of the epoch's restoring beam, of variance $v$, the noise $\mathbf{n}_i$ has variance
+
+$$\sigma^2 = \left[\left(\frac{A}{\mathrm{SNR}_i}\right)^2 + B^2\right] v', \qquad v' = v^{\alpha}\,(v_{\min} v_{\max})^{(1-\alpha)/2} ,$$
+
+so the error falls as $1/\mathrm{SNR}$ to a systematic floor $B$, both in units of the beam, and $\alpha$ sets how far the noise follows the beam's shape (1 beam-shaped, 0 round).
+
+**Position classification.** Each detection is an inlier or an outlier $\lambda$ times wider, a fraction $f$ of them outliers. With $\mathbf{r}_i = \mathbf{x}_i - \boldsymbol{\mu}_j - \boldsymbol{\tau}_e$ and $\Sigma_i$ the covariance above,
+
+$$\mathcal{L}_i = (1-f)\,\mathcal{N}(\mathbf{r}_i;\,\Sigma_i) + f\,\mathcal{N}(\mathbf{r}_i;\,\lambda^2\Sigma_i), \qquad P^{\mathrm{out}}_i = \frac{f\,\mathcal{N}(\mathbf{r}_i;\,\lambda^2\Sigma_i)}{\mathcal{L}_i} ,$$
+
+$P^{\mathrm{out}}_i$ averaged over the posterior.
+
+**Flux density classification.** $\mathrm{SNR}_i = S_j(1+g_e)/\mathrm{rms}_i$ comes from each source's fitted true peak $S_j$ and each epoch's flux scale $g_e$. With $S' = S_j(1+g_e)$, $\sigma_p^2 = (k\,\mathrm{rms}_i)^2 + (f_{\mathrm{frac}} S')^2$ and $\Phi$ the normal CDF, each source in each epoch is one of
+
+| Outcome | Likelihood |
+|---|---|
+| Measured, peak $p_i \geq T\,\mathrm{rms}_i$ | $\mathcal{N}(p_i;\,S',\,\sigma_p)$ |
+| Detected, $p_i < T\,\mathrm{rms}_i$ | $\Phi\!\left(\frac{T\,\mathrm{rms}_i - S'}{\sigma_p}\right) - \Phi\!\left(\frac{t\,\mathrm{rms}_i - S'}{\sigma_p}\right)$ |
+| Not detected | $\Phi\!\left(\frac{t\,\mathrm{rms}_e - S'}{\sigma_p}\right)$ |
+
+so faint detections and non-detections are censored rather than biasing $S_j$ high. $T$ is `MCMC.flux_censor_snr`, $t$ is `MCMC.detection_censor_snr`, and the two censored outcomes also happen with a small probability for any other reason (`MCMC.detection_floor`).
+
+Differential aberration is removed first. Positions, translations, flux densities and every noise parameter are sampled together by MCMC, and the translations $\boldsymbol{\tau}_e$, with their uncertainties, correct a target's positions.
+
 ## Install
 
 Requires Python 3.10 or later.
@@ -20,7 +50,7 @@ Or clone the repository and run `pip install ".[extraction]"` inside it. Clone i
 sudo apt install gfortran libboost-python-dev libboost-numpy-dev   # Debian / Ubuntu
 ```
 
-If PyBDSF won't build, `conda install -c conda-forge bdsf` usually works. You can also install without `[extraction]`; every step except `astkat extract` still runs.
+If PyBDSF won't build, `conda install -c conda-forge bdsf` usually works. You can also install without `[extraction]` and use AstKAT's own source finder (`astkat init -e astkat`, or `EXTRACTION.method: astkat`), which needs nothing extra.
 
 ## Quickstart
 
@@ -28,7 +58,7 @@ Put your epoch images (FITS, one per epoch) in a folder. Then, from a new, empty
 
 ```bash
 astkat init -i /path/to/images -n myfield   # set up the project and stack a deep image
-astkat extract                              # find sources in every epoch (PyBDSF)
+astkat extract                              # find sources in every epoch (PyBDSF or AstKAT's finder)
 astkat filter                               # keep point sources
 astkat match                                # cross-match sources between epochs
 astkat fit                                  # joint fit (several minutes)
@@ -41,7 +71,7 @@ Run every step from the project directory. Each step reads what the previous one
 | Step | What it does |
 |---|---|
 | `init` | Creates the project folders and `astkat_files/astkat.yaml`, and stacks the epochs into a deep image. That image is the reference list of sources. |
-| `extract` | Runs PyBDSF on every epoch and on the deep image. |
+| `extract` | Finds the sources in every epoch and in the deep image, with PyBDSF or AstKAT's own finder (`EXTRACTION.method`). Both write the same catalogue. |
 | `filter` | Keeps sources that look like point sources. |
 | `match` | Matches each epoch's sources to the reference list, then keeps sources that are seen often enough, point-like and not variable. |
 | `fit` | Fits every position at once: the true source positions, a shift for each epoch, and how the position errors depend on SNR. |
@@ -100,7 +130,7 @@ Give a row its own systematic position error, such as the scatter from a confusi
 |---|---|
 | `results/` | `fit_summary.txt`; `offsets_translations_allepochs.csv` (the shift of each epoch); `target_<name>.csv` (corrected target positions) and its covariance; `matched_catalog_<project>.npz` (the matched sources) |
 | `plots/` | Diagnostic figures (PNG and PDF) for the fit, the offsets and the target |
-| `pybdsf_files/` | PyBDSF source catalogue for each epoch and the deep image |
+| `pybdsf_files/` | Source catalogue for each epoch and the deep image (PyBDSF's columns, from either finder) |
 | `astkat_files/` | `astkat.yaml` (the project settings) and intermediate catalogues |
 | `logs/` | A log of each step |
 
@@ -113,7 +143,9 @@ Give a row its own systematic position error, such as the scatter from a confusi
 - `BOOKKEEPING.stack_beam_growth`: further epochs are added while they widen the stack's common beam by at most this fraction of its area (default 0.15). Raise it for a deeper but less sharp image.
 
 **Source finding** (`extract`)
-- `PYBDSF.snr_threshold`: the detection threshold, in sigma.
+- `EXTRACTION.method`: `pybdsf` (default), or `astkat` for AstKAT's own finder. Its settings are in `FINDER`, PyBDSF's in `PYBDSF`.
+- `EXTRACTION.snr_threshold`: the detection threshold, in sigma, for either finder.
+- `FINDER.fit`: `wls` (default) weights pixels independently, as PyBDSF; `gls` uses the measured noise correlation, but on real images its positions follow CLEAN's model and scatter more. Errors account for the correlated noise either way.
 
 **Matching** (`match`)
 - `THRESHOLDS.match_threshold`: the matching region, an ellipse shaped like the beam with semi-axes this many times BMAJ and BMIN. The default, 0.75, is 1.5 times the beam.

@@ -25,12 +25,14 @@ from scipy.spatial import cKDTree
 from scipy.special import ndtr
 
 try:
-    from .utils import msg, title, parse_phase_center, column_index, S_CODES, AMBIGUOUS, DEFAULT_SEED, beam_frame
+    from .utils import (msg, title, parse_phase_center, column_index, S_CODES, AMBIGUOUS, DEFAULT_SEED, beam_frame,
+                        extraction_settings)
     from .fit import (FitData, load_catalog, load_results, tangent_plane_arcsec, epoch_beams,
                       noise_variances, epoch_metadata, _vector_products, affine_diagnostics,
                       affine_summary_lines, FWHM_TO_SIGMA)
 except ImportError:
-    from utils import msg, title, parse_phase_center, column_index, S_CODES, AMBIGUOUS, DEFAULT_SEED, beam_frame
+    from utils import (msg, title, parse_phase_center, column_index, S_CODES, AMBIGUOUS, DEFAULT_SEED, beam_frame,
+                       extraction_settings)
     from fit import (FitData, load_catalog, load_results, tangent_plane_arcsec, epoch_beams,
                      noise_variances, epoch_metadata, _vector_products, affine_diagnostics,
                      affine_summary_lines, FWHM_TO_SIGMA)
@@ -653,7 +655,7 @@ def completeness_with_truth(config, results, in_fit, sources):
            'completeness_err': binomial_error(frac, n),
            'measured': frac_measured, 'measured_err': binomial_error(frac_measured, n_measured),
            'n': n, 'n_measured': n_measured, 'lost': lost, 'threshold': censor,
-           'pybdsf_threshold': float(results['config']['PYBDSF']['snr_threshold']),
+           'pybdsf_threshold': extraction_settings(results['config'])['snr_threshold'],
            # Without a flux density fit there is no fitted peak noise; the step is then drawn for the rms alone.
            'width': float(results['parameters']['peak_noise']['median']) if 'peak_noise' in results['parameters']
            else 1.0,

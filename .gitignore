@@ -11,3 +11,6 @@ plots/
 logs/
 images/
 sim_target/
+
+# Isolated development diagnostics, kept local
+diagnostics/
