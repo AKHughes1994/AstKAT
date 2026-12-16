@@ -1446,9 +1446,9 @@ def simulation_noise_figure(check):
 
 def reference_noise_epoch_figure(data):
     """
-    One reference image's noise region and autocorrelation, against the synthesised noise and the beam.
+    One reference image's noise and autocorrelation, against the synthesised noise and the beam.
 
-    First panel: the region in units of its robust sigma, clipped at
+    With a noise box (--reference-region), first panel: the box in units of its robust sigma, clipped at
     +/- 5, with the pixels masked as sources outlined in the highlight colour and
     the beam in the lower-left corner, titled with the robust rms in
     microJy per beam. Second: the reference image's
@@ -1464,26 +1464,31 @@ def reference_noise_epoch_figure(data):
         From simulate.reference_noise_figure_data.
     """
     set_style()
-    fig, axes = plt.subplots(1, 4, figsize=(18.0, 4.4), gridspec_kw={'wspace': 0.45})
+    boxed = data['significance'] is not None                     # noise measured in a box: its map comes first
+    fig, axes = plt.subplots(1, 3 + boxed, figsize=(4.5 * (3 + boxed), 4.4), gridspec_kw={'wspace': 0.45})
+    axes = list(axes) if boxed else [None] + list(axes)
 
     ax = axes[0]
-    image = ax.imshow(data['significance'], origin='lower', extent=data['region_extent'], cmap=COLOUR_MAP,
-                      vmin=-5.0, vmax=5.0, interpolation='nearest')
-    if data['masked'].any():
-        ax.contour(*np.meshgrid(data['region_ra'], data['region_dec']), data['masked'].astype(float),
-                   levels=[0.5], colors=HIGHLIGHT_COLOUR, linewidths=0.8)
-    left, right, bottom, top = data['region_extent']
-    bmaj, bmin, bpa = data['beam_arcsec']
-    ax.add_patch(Ellipse((left + 0.1 * (right - left), bottom + 0.1 * (top - bottom)), bmaj, bmin,
-                         angle=90.0 - bpa, facecolor='none', edgecolor=DATA_COLOUR, lw=1.0))
-    cbar = fig.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
-    cbar.set_label(r'Pixel value / $\sigma$', rotation=270, labelpad=14)
-    cbar.ax.tick_params(which='both', direction='in')
-    ax.set_xlabel('Right ascension offset (arcsec)')
-    ax.set_ylabel('Declination offset (arcsec)')
-    ax.set_title(rf"rms $\sigma = {data['rms_ujy']:.1f}\,\mu$Jy beam$^{{-1}}$", fontsize=11)
+    if boxed:
+        image = ax.imshow(data['significance'], origin='lower', extent=data['region_extent'], cmap=COLOUR_MAP,
+                          vmin=-5.0, vmax=5.0, interpolation='nearest')
+        if data['masked'].any():
+            ax.contour(*np.meshgrid(data['region_ra'], data['region_dec']), data['masked'].astype(float),
+                       levels=[0.5], colors=HIGHLIGHT_COLOUR, linewidths=0.8)
+        left, right, bottom, top = data['region_extent']
+        bmaj, bmin, bpa = data['beam_arcsec']
+        ax.add_patch(Ellipse((left + 0.1 * (right - left), bottom + 0.1 * (top - bottom)), bmaj, bmin,
+                             angle=90.0 - bpa, facecolor='none', edgecolor=DATA_COLOUR, lw=1.0))
+        cbar = fig.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
+        cbar.set_label(r'Pixel value / $\sigma$', rotation=270, labelpad=14)
+        cbar.ax.tick_params(which='both', direction='in')
+        ax.set_xlabel('Right ascension offset (arcsec)')
+        ax.set_ylabel('Declination offset (arcsec)')
+        ax.set_title(rf"rms $\sigma = {data['rms_ujy']:.1f}\,\mu$Jy beam$^{{-1}}$", fontsize=11)
 
     ax = axes[1]
+    if not boxed:
+        ax.set_title(rf"rms $\sigma = {data['rms_ujy']:.1f}\,\mu$Jy beam$^{{-1}}$", fontsize=11)
     d_ra, d_dec, rho = data['d_ra'], data['d_dec'], data['rho']
     image = ax.imshow(rho, origin='lower', extent=data['lag_extent'], cmap=COLOUR_MAP, vmin=min(0.0, rho.min()),
                       vmax=1.0)

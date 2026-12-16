@@ -82,8 +82,8 @@ def setup_argument_parser():
                         help='Build no deep image; an epoch catalogue (THRESHOLDS.ref_index) is the reference')
     parser.add_argument('-r', '--rms', type=parse_rms_arg, default=False,
                         help='Fixed image RMS in Jy/beam, or "false" to let PyBDSF measure it (default: false)')
-    parser.add_argument('-e', '--extraction', choices=EXTRACTION_METHODS, default='pybdsf',
-                        help='Source finder: PyBDSF, or AstKAT\'s own finder (default: pybdsf)')
+    parser.add_argument('-e', '--extraction', choices=EXTRACTION_METHODS, default='astkat',
+                        help='Source finder: AstKAT\'s own finder, or PyBDSF (default: astkat)')
     parser.add_argument('--seed', type=int, default=DEFAULT_SEED,
                         help=f'Random seed used throughout the pipeline (default: {DEFAULT_SEED})')
     parser.add_argument('--simulated', action='store_true',
@@ -97,7 +97,7 @@ def setup_argument_parser():
 # ============================================================================
 
 def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
-                          seed=DEFAULT_SEED, simulated=False, extraction='pybdsf'):
+                          seed=DEFAULT_SEED, simulated=False, extraction='astkat'):
     """
     Default astkat.yaml contents for a new project.
 
@@ -141,7 +141,7 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
             'memory_safety_fraction': 0.75,         # share of free memory parallel steps may use
         },
         'EXTRACTION': {                             # settings shared by both source finders
-            'method': extraction,                   # 'pybdsf', or 'astkat' for AstKAT's own finder (finder.py)
+            'method': extraction,                   # 'astkat', AstKAT's own finder (finder.py), or 'pybdsf'
             'snr_threshold': PYBDSF_SNR_THRESHOLD,  # detection threshold, in sigma; below MCMC.flux_censor_snr
             'overwrite': False,                     # re-run the finder when a catalogue already exists
             'parallel': True,                       # images in parallel as memory allows; false runs one at a time

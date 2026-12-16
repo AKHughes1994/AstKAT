@@ -44,13 +44,13 @@ pip install "astkat[extraction] @ git+https://github.com/AKHughes1994/AstKAT.git
 
 Or clone the repository and run `pip install ".[extraction]"` inside it. Clone it if you want the [example script](#try-it-on-simulated-data), as pip doesn't install `examples/`.
 
-`[extraction]` adds [PyBDSF](https://pybdsf.readthedocs.io), which finds the sources in the images. It compiles Fortran and C code, so it needs `gfortran` and Boost first:
+`[extraction]` adds [PyBDSF](https://pybdsf.readthedocs.io), an alternative to AstKAT's own source finder (the default), which needs nothing extra. It compiles Fortran and C code, so it needs `gfortran` and Boost first:
 
 ```bash
 sudo apt install gfortran libboost-python-dev libboost-numpy-dev   # Debian / Ubuntu
 ```
 
-If PyBDSF won't build, `conda install -c conda-forge bdsf` usually works. You can also install without `[extraction]` and use AstKAT's own source finder (`astkat init -e astkat`, or `EXTRACTION.method: astkat`), which needs nothing extra.
+If PyBDSF won't build, `conda install -c conda-forge bdsf` usually works. Without `[extraction]` every step runs with AstKAT's own finder; choose PyBDSF with `astkat init -e pybdsf`, or `EXTRACTION.method: pybdsf`.
 
 ## Quickstart
 
@@ -143,7 +143,7 @@ Give a row its own systematic position error, such as the scatter from a confusi
 - `BOOKKEEPING.stack_beam_growth`: further epochs are added while they widen the stack's common beam by at most this fraction of its area (default 0.15). Raise it for a deeper but less sharp image.
 
 **Source finding** (`extract`)
-- `EXTRACTION.method`: `pybdsf` (default), or `astkat` for AstKAT's own finder. Its settings are in `FINDER`, PyBDSF's in `PYBDSF`.
+- `EXTRACTION.method`: `astkat`, AstKAT's own finder (default), or `pybdsf`. Their settings are in `FINDER` and `PYBDSF`. Projects made before `EXTRACTION` existed keep PyBDSF.
 - `EXTRACTION.snr_threshold`: the detection threshold, in sigma, for either finder.
 - `FINDER.fit`: `wls` (default) weights pixels independently, as PyBDSF; `gls` uses the measured noise correlation, but on real images its positions follow CLEAN's model and scatter more. Errors account for the correlated noise either way.
 
@@ -167,21 +167,22 @@ Give a row its own systematic position error, such as the scatter from a confusi
 
 | Mode | Makes | Tests |
 |---|---|---|
-| `noise` (default) | Realistic images with beam-correlated noise. The position errors come from PyBDSF's own fitting. | The whole pipeline on realistic data |
+| `noise` (default) | Realistic images with beam-correlated noise. The position errors come from the source finder's own fitting. | The whole pipeline on realistic data |
 | `flat` | Noise-free images with every error injected directly: SNR term, floor, outliers and flux errors | Extraction, matching and the fit, against known values |
 | `catalogue` | The matched catalogue directly, skipping extraction and matching | The fit on its own |
-| `reference` | Like `noise`, but one epoch per real image you give it. Each epoch takes its image's pixel scale, phase centre, frequency, date and beam, plus noise with the rms and correlation measured in a source-free box of that image. | The whole pipeline on noise like your own data |
+| `reference` | Like `noise`, but one epoch per real image you give it. Each epoch takes its image's pixel scale, phase centre, frequency, date and beam, plus noise with that image's own rms and correlation, measured as the source finder measures them. | The whole pipeline on noise like your own data |
 | `target` | A moving target in an existing project's epochs, written for `astkat target`. Run it after `astkat offsets`, from the project directory. | Target correction |
 
 ```bash
 astkat simulate --mode flat -i 100 -o images   # 100 epochs into images/
-astkat simulate --mode reference --reference /path/to/images --reference-region "17:27:43.3 -16:12:04 400"
+astkat simulate --mode reference --reference /path/to/images
 astkat simulate -h                             # every option: injected errors, seeds, target motion, ...
 ```
 
 In `reference` mode:
 - `--reference` takes FITS files or folders (deep `*_stacked.fits` images are skipped). Only the most common frequency band is used.
-- `--reference-region` is required. It gives the box whose noise is measured in every image: a centre (RA Dec, colon-separated, or 0-based pixel x y) and a side length in pixels. Pick a box with no sources in it. Each side must be at least 4 × `--max-lag` beam widths.
+- Each image's noise is measured as the source finder does it: emission masked, within the primary beam's half-power radius, or `--noise-radius` degrees.
+- `--reference-region` measures it in a box instead: a centre (RA Dec, colon-separated, or 0-based pixel x y) and a side length in pixels, e.g. `"17:27:43.3 -16:12:04 400"`. Pick a box with no sources in it. Each side must be at least 4 × `--max-lag` beam widths.
 - The image size still comes from `-s`, so true pixel positions match the other modes.
 - `plots/simulate_reference_noise/` shows each image's noise box and its noise correlation, real against simulated. `plots/simulate_reference_noise` compares their widths for every epoch.
 

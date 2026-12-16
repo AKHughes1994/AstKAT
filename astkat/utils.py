@@ -55,11 +55,14 @@ def extraction_settings(config):
     """
     The settings shared by both source finders: method ('pybdsf' or 'astkat'), snr_threshold, overwrite, parallel.
 
-    Read from the EXTRACTION section of astkat.yaml. Projects made before it existed keep the last three in
-    PYBDSF and have no method, so they fall back to those and to PyBDSF.
+    Read from the EXTRACTION section of astkat.yaml; the method defaults to AstKAT's finder. Projects made
+    before the section existed keep the last three in PYBDSF and ran PyBDSF, so they fall back to those and to
+    PyBDSF, and a re-run does not mix finders with the catalogues they have.
     """
-    legacy, section = config.get('PYBDSF', {}), config.get('EXTRACTION', {})
-    settings = {'method': section.get('method', 'pybdsf'),
+    legacy, section = config.get('PYBDSF', {}), config.get('EXTRACTION')
+    if section is None:
+        section = {'method': 'pybdsf'}
+    settings = {'method': section.get('method', 'astkat'),
                 'snr_threshold': float(section.get('snr_threshold',
                                                    legacy.get('snr_threshold', PYBDSF_SNR_THRESHOLD))),
                 'overwrite': section.get('overwrite', legacy.get('overwrite', False)),

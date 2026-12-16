@@ -27,11 +27,13 @@ Modes
             directories whose *.fits files are used), as noise mode
             but with each image's pixel scale, phase centre, frequency, date
             and beam, at the size set by -s (so the true pixel positions
-            match the other modes), and noise synthesised with the autocorrelation
-            and rms measured in a square region of it, which
-            --reference-region must give and which should be free of
-            sources; only the most common frequency band is used, and the
-            images kept are listed
+            match the other modes), and noise synthesised with the
+            autocorrelation and rms of the image's own noise. By default
+            these are measured as the source finder measures them
+            (finder.measure_noise): emission masked, within the primary
+            beam's half-power radius or --noise-radius; --reference-region
+            measures them in a source-free box instead. Only the most common
+            frequency band is used, and the images kept are listed
     target  a moving target in an existing project's epochs, written as a
             catalogue for target.py; needs fit.py and offsets.py outputs and
             runs from the project directory
@@ -65,6 +67,8 @@ Usage
     python simulate.py --mode noise --extended-fraction 0.05
     python simulate.py --mode flat -a 1.0 -b 0.01
     python simulate.py --mode catalogue -a 1.0 -b 0.01 -k 1.3
+    python simulate.py --mode reference --reference images/ -b 0.01
+    python simulate.py --mode reference --reference images/ --noise-radius 0.3
     python simulate.py --mode reference --reference images/ --reference-region "2048 1800 400" -b 0.01
     python simulate.py --mode reference --reference images/*.fits --reference-region "17:27:43.3 -16:12:04 400"
     python simulate.py --mode reference --reference images/*.fits --reference-region "2048 1800 400"
@@ -90,8 +94,8 @@ Writes, in plots/ of the working directory
     noise mode with correlated noise
     simulate_noise_correlation.pdf/.png   the simulated noise autocorrelation against the beam
     reference mode
-    simulate_reference_noise/{image}.png  per reference image: its noise region, and the reference and
-                                          synthesised autocorrelations against the beam
+    simulate_reference_noise/{image}.png  per reference image: its noise box (--reference-region only), and
+                                          the reference and synthesised autocorrelations against the beam
     simulate_reference_noise.pdf/.png     correlation FWHM ratios of every epoch
 """
 
@@ -120,11 +124,13 @@ try:
     from .utils import msg, title, DEFAULT_SEED, SIMULATION_TRUTH_FILE, CATALOG_COLUMNS, S_CODES, \
         PYBDSF_SNR_THRESHOLD, parse_phase_center
     from .extraction import image_properties
+    from .finder import measure_noise, read_image
     from .plot import simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
 except ImportError:
     from utils import msg, title, DEFAULT_SEED, SIMULATION_TRUTH_FILE, CATALOG_COLUMNS, S_CODES, \
         PYBDSF_SNR_THRESHOLD, parse_phase_center
     from extraction import image_properties
+    from finder import measure_noise, read_image
     from plot import simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
 
 
@@ -598,6 +604,39 @@ def synthesise_noise(residual, image_size, sigma, rng):
     return noise[:image_size, :image_size] * sigma / np.sqrt(variance)
 
 
+def synthesise_from_correlation(rho, image_size, sigma, rng):
+    """
+    Stationary Gaussian noise with a measured correlation coefficient, by filtering white noise.
+
+    The power spectrum is the Fourier transform of rho, tapered to zero at its largest lag by a radial cos^2 so
+    its truncation rings little; the few negative values left are clipped. The field is scaled by the variance
+    the filter implies, as synthesise_noise does.
+
+    Parameters
+    ----------
+    rho : ndarray, shape (2 L + 1, 2 L + 1)
+        Correlation coefficient, zero lag at the centre.
+    image_size : int
+    sigma : float
+        Standard deviation of the noise process.
+    rng : numpy.random.Generator
+
+    Returns
+    -------
+    ndarray, shape (image_size, image_size)
+    """
+    lag = rho.shape[0] // 2
+    side = image_size + 2 * lag
+    dy, dx = np.mgrid[-lag:lag + 1, -lag:lag + 1]
+    taper = np.cos(0.5 * np.pi * np.minimum(np.hypot(dx, dy) / (lag + 1), 1.0)) ** 2
+    covariance = np.zeros((side, side))
+    covariance[dy % side, dx % side] = rho * taper                  # zero lag at the origin, negative lags wrapped
+    power = np.clip(np.fft.rfft2(covariance).real, 0.0, None)
+    variance = np.fft.irfft2(power, s=covariance.shape)[0, 0]
+    noise = np.fft.irfft2(np.fft.rfft2(rng.standard_normal(covariance.shape)) * np.sqrt(power), s=covariance.shape)
+    return noise[:image_size, :image_size] * sigma / np.sqrt(variance)
+
+
 def reference_noise_check(noise, reference):
     """
     Closure test of synthesised noise: its central autocorrelation fitted against the reference image's.
@@ -933,11 +972,34 @@ def measure_region(path, header, beam, region, max_lag_beams):
             'peak': float(np.max(np.abs(field[finite] - median)) / sigma), 'rho': rho, 'residual': residual}
 
 
+def measure_radius(path, max_lag_beams, radius_deg=None):
+    """
+    Noise of a reference image as the source finder measures it: finder.measure_noise, emission masked, within
+    radius_deg of the centre (None: the primary beam's half-power radius).
+
+    Returns
+    -------
+    dict
+        rms (median of the rms map within the radius, image units), masked (fraction of the pixels within the
+        radius masked as emission or blank), rho ((2 L + 1, 2 L + 1), L = max_lag_beams BMAJ, capped at the
+        correlation's own reach) and radius_deg.
+    """
+    image, beam, pixel_scale, frequency_hz, _ = read_image(path)
+    noise = measure_noise(image, beam, pixel_scale, frequency_hz, radius_deg=radius_deg)
+    centre = noise['acf'].shape[0] // 2
+    lag = min(int(np.ceil(max_lag_beams * beam[0])), centre)
+    return {'rms': float(np.median(noise['sigma'][noise['inside']])),
+            'masked': float(1.0 - noise['used'].sum() / noise['inside'].sum()),
+            'rho': noise['acf'][centre - lag:centre + lag + 1, centre - lag:centre + lag + 1],
+            'radius_deg': noise['radius_deg']}
+
+
 def reference_noise_figure_data(reference, check, region, pixel_scale, max_lag_beams):
     """
-    Numbers for plot.reference_noise_epoch_figure: one reference image's noise region and autocorrelations.
+    Numbers for plot.reference_noise_epoch_figure: one reference image's autocorrelations and, with a noise box,
+    its map.
 
-    The region is measured again here, so no image is held between epochs.
+    The box is measured again here, so no image is held between epochs.
 
     Parameters
     ----------
@@ -945,8 +1007,8 @@ def reference_noise_figure_data(reference, check, region, pixel_scale, max_lag_b
         From read_references.
     check : dict
         From reference_noise_check, for the synthesised noise.
-    region : dict
-        From parse_region.
+    region : dict or None
+        From parse_region; None when the noise was measured within a radius (no map).
     pixel_scale : float
         Arcsec per pixel.
     max_lag_beams : float
@@ -955,7 +1017,7 @@ def reference_noise_figure_data(reference, check, region, pixel_scale, max_lag_b
     Returns
     -------
     dict
-        significance (size, size), (pixel - median) / sigma, NaN where blanked;
+        significance (size, size), (pixel - median) / sigma, NaN where blanked, or None without a box;
         masked (size, size) bool, pixels masked as sources; region_ra,
         region_dec (size,) pixel offsets from the region centre in arcsec and
         region_extent for imshow (right ascension increasing to the left);
@@ -966,31 +1028,38 @@ def reference_noise_figure_data(reference, check, region, pixel_scale, max_lag_b
         'synthesised'; name, the image's file name.
     """
     beam = reference['beam']
-    measured = measure_region(reference['path'], fits.getheader(reference['path']), beam, region, max_lag_beams)
-    n = measured['field'].shape[0]
-    offsets = (np.arange(n) - 0.5 * (n - 1)) * pixel_scale
     half = 0.5 * pixel_scale
-
-    max_lag = measured['rho'].shape[0] // 2
+    max_lag = reference['rho'].shape[0] // 2
     lags = np.arange(-max_lag, max_lag + 1)
     dx, dy = np.meshgrid(lags, lags)
     reach = max_lag * pixel_scale + half
     cov = pixel_covariance(beam['bmaj_pixels'], beam['bmin_pixels'], beam['bpa_deg'])
-    return {
+    data = {
+        'significance': None,
+        'beam_arcsec': (beam['bmaj_pixels'] * pixel_scale, beam['bmin_pixels'] * pixel_scale, beam['bpa_deg']),
+        # Reference images are in Jy per beam
+        'rms_ujy': reference['sigma'] * 1e6,
+        'rho': reference['rho'], 'rho_synthesised': check['rho'], 'beam_rho': gaussian_map(dx, dy, cov),
+        'd_ra': -dx * pixel_scale, 'd_dec': dy * pixel_scale, 'lag_extent': [reach, -reach, -reach, reach],
+        'cuts': beam_axis_cuts({'reference': reference['rho'], 'synthesised': check['rho']}, beam, pixel_scale),
+        'name': Path(reference['path']).stem,
+    }
+    if region is None:
+        return data
+
+    # A noise box: its map, measured again here so no image is held between epochs
+    measured = measure_region(reference['path'], fits.getheader(reference['path']), beam, region, max_lag_beams)
+    n = measured['field'].shape[0]
+    offsets = (np.arange(n) - 0.5 * (n - 1)) * pixel_scale
+    data.update({
         'significance': np.where(measured['finite'], (measured['field'] - measured['median']) / measured['sigma'],
                                  np.nan),
         'masked': measured['finite'] & ~measured['used'],
         # Pixel x increases to the West, so right ascension offsets run opposite to it
         'region_ra': -offsets, 'region_dec': offsets,
         'region_extent': [offsets[-1] + half, offsets[0] - half, offsets[0] - half, offsets[-1] + half],
-        'beam_arcsec': (beam['bmaj_pixels'] * pixel_scale, beam['bmin_pixels'] * pixel_scale, beam['bpa_deg']),
-        # Reference images are in Jy per beam
-        'rms_ujy': measured['rms'] * 1e6,
-        'rho': measured['rho'], 'rho_synthesised': check['rho'], 'beam_rho': gaussian_map(dx, dy, cov),
-        'd_ra': -dx * pixel_scale, 'd_dec': dy * pixel_scale, 'lag_extent': [reach, -reach, -reach, reach],
-        'cuts': beam_axis_cuts({'reference': measured['rho'], 'synthesised': check['rho']}, beam, pixel_scale),
-        'name': Path(reference['path']).stem,
-    }
+    })
+    return data
 
 
 def reference_paths(entries):
@@ -1034,37 +1103,40 @@ def reference_paths(entries):
     return paths
 
 
-def read_references(paths, region, max_lag_beams):
+def read_references(paths, region, max_lag_beams, radius_deg=None):
     """
     Geometry, beam and noise of each real image that reference mode reproduces, in time order.
 
     Only the most common frequency band is kept (stacking.select_single_band,
     which logs the bands found), and every image kept and left out is listed.
     Every kept image must be square with one size, one pixel scale and one
-    phase centre. In the region of each (parse_region) the noise is measured
-    with measure_region and its autocorrelation fitted; a warning names every
-    image with pixels beyond SOURCE_LEVEL sigma in the region, which are
-    masked but mean it is not free of sources.
+    phase centre. The noise of each is measured within radius_deg of its
+    centre as the source finder measures it (measure_radius), or, given a
+    region (parse_region), in that box with measure_region, where a warning
+    names every image with pixels beyond SOURCE_LEVEL sigma, which are masked
+    but mean the box is not free of sources. Its autocorrelation is fitted.
 
     Parameters
     ----------
     paths : list of str
         FITS images and directories of them (reference_paths).
-    region : dict
-        From parse_region.
+    region : dict or None
+        From parse_region; None measures within radius_deg instead.
     max_lag_beams : float
         Largest lag of the autocorrelation, in units of BMAJ.
+    radius_deg : float or None
+        Without a region: the radius, None for the primary beam's half-power radius.
 
     Returns
     -------
     list of dict
         path, image_size, pixel_scale (arcsec), centre (RA, Dec in deg),
         frequency_hz, date_obs (ISO), beam (from make_beam, in pixels),
-        region_centre ((x, y), 0-based pixels), sigma (rms of the unmasked
-        pixels, image units), masked (fraction of the region masked), rho
-        ((2 L + 1, 2 L + 1) correlation coefficient), residual (for
-        synthesise_noise) and correlation_fwhm_pixels ((2,) fitted FWHM,
-        major and minor).
+        region_centre ((x, y), 0-based pixels, None within a radius), radius_deg
+        (None with a box), sigma (rms, image units), masked (fraction of the
+        region masked), rho ((2 L + 1, 2 L + 1) correlation coefficient),
+        residual (a box's, for synthesise_noise; None within a radius) and
+        correlation_fwhm_pixels ((2,) fitted FWHM, major and minor).
     """
     try:
         from .stacking import select_single_band
@@ -1089,13 +1161,20 @@ def read_references(paths, region, max_lag_beams):
         beam = make_beam(header['BMAJ'] * 3600.0 / pixel_scale, header['BMIN'] * 3600.0 / pixel_scale,
                          float(header['BPA']))
 
-        measured = measure_region(path, header, beam, region, max_lag_beams)
+        if region is None:
+            measured = measure_radius(path, max_lag_beams, radius_deg)
+            measured.update({'centre': None, 'residual': None})
+            msg(f"{Path(path).name}: rms {measured['rms'] * 1e6:.1f} uJy/beam within {measured['radius_deg']:.3f} deg, "
+                f"{measured['masked'] * 100:.1f}% masked as emission")
+        else:
+            measured = measure_region(path, header, beam, region, max_lag_beams)
+            measured['masked'] = float(1.0 - measured['used'].mean())
         fwhm, _ = fit_central_lobe(measured['rho'], beam)
         lag = measured['rho'].shape[0] // 2
         if lag < np.ceil(max_lag_beams * beam['bmaj_pixels']):
-            msg(f"{Path(path).name}: autocorrelation lags capped at {lag} px ({lag / beam['bmaj_pixels']:.1f} BMAJ), "
-                f"a quarter of the {region['size']} px noise region")
-        if measured['n_excess']:
+            msg(f"{Path(path).name}: autocorrelation lags capped at {lag} px ({lag / beam['bmaj_pixels']:.1f} BMAJ)"
+                + (f", a quarter of the {region['size']} px noise region" if region else ""))
+        if region is not None and measured['n_excess']:
             msg(f"WARNING: {Path(path).name} has {measured['n_excess']} px beyond {SOURCE_LEVEL:g} sigma in the noise "
                 f"region centred on (x, y) = {measured['centre']} (largest {measured['peak']:.1f} sigma)")
             msg("they are masked with a margin of one BMAJ, but a source-free region is better")
@@ -1104,8 +1183,8 @@ def read_references(paths, region, max_lag_beams):
                            'centre': (float(header['CRVAL1']), float(header['CRVAL2'])),
                            'frequency_hz': float(header['CRVAL3']), 'date_obs': Time(header['DATE-OBS']).isot,
                            'beam': beam, 'region_centre': measured['centre'], 'sigma': measured['rms'],
-                           'masked': float(1.0 - measured['used'].mean()), 'rho': measured['rho'],
-                           'residual': measured['residual'],
+                           'radius_deg': measured.get('radius_deg'), 'masked': measured['masked'],
+                           'rho': measured['rho'], 'residual': measured['residual'],
                            'correlation_fwhm_pixels': fwhm})
     references.sort(key=lambda r: Time(r['date_obs']).mjd)
 
@@ -1124,8 +1203,13 @@ def read_references(paths, region, max_lag_beams):
         f"from {references[0]['date_obs']} to {references[-1]['date_obs']}, {first['image_size']} x "
         f"{first['image_size']} px of {first['pixel_scale']:.3f}\", phase centre RA {first['centre'][0]:.5f}, "
         f"Dec {first['centre'][1]:.5f} deg")
-    msg(f"Noise measured in a {region['size']} px box centred on {' '.join(region['text'].replace(',', ' ').split()[:2])} "
-        f"(x, y = {first['region_centre']} in the first image)")
+    if region is None:
+        msg(f"Noise measured as the source finder does: emission masked, within {first['radius_deg']:.3f} deg of the "
+            f"image centre" + (" (the primary beam's half-power radius)" if radius_deg is None else ""))
+    else:
+        msg(f"Noise measured in a {region['size']} px box centred on "
+            f"{' '.join(region['text'].replace(',', ' ').split()[:2])} (x, y = {first['region_centre']} in the first "
+            f"image)")
     return references
 
 
@@ -1173,7 +1257,8 @@ def run_simulation(args):
 
     # Reference mode takes the number of epochs and the pixel scale from the images; every mode takes the size
     # from -s, so a given seed puts the true sources at the same pixels.
-    references = read_references(args.reference, args.reference_region, args.max_lag) if reference else None
+    references = (read_references(args.reference, args.reference_region, args.max_lag, args.noise_radius)
+                  if reference else None)
     n_images = len(references) if reference else args.n_images
     n_total = n_images + args.n_bad_freq_epochs
     image_size = args.image_size
@@ -1191,7 +1276,7 @@ def run_simulation(args):
     msg(f"Injected errors: A = {A} beam sigma at SNR 1"
         + (f", beta = {args.beta}, SNR_b = {args.snr_break}, gamma = {args.snr_gamma}" if flat else "")
         + f", B = {args.b_parameter}" + ("\" per axis" if args.b_absolute else " beam sigma")
-        + ("" if flat else "; the SNR-dependent error comes from PyBDSF's fitting"))
+        + ("" if flat else "; the SNR-dependent error comes from the source finder's fitting"))
     if flat:
         msg(f"Peak noise k = {args.peak_noise} rms; "
             f"outlier fraction {args.outlier_fraction} at {args.outlier_scale}x the width"
@@ -1292,7 +1377,8 @@ def run_simulation(args):
             image += rng.normal(FLAT_BACKGROUND, FLAT_BACKGROUND_SIGMA, image.shape)
         elif reference:
             # Noise with the reference image's autocorrelation and rms, checked against it before sources are added
-            noise = synthesise_noise(ref['residual'], image_size, rms, rng)
+            noise = (synthesise_from_correlation(ref['rho'], image_size, rms, rng) if ref['residual'] is None
+                     else synthesise_noise(ref['residual'], image_size, rms, rng))
             noise_check = reference_noise_check(noise, ref)
             image += noise * noise_scale
             reference_noise_epoch_figure(reference_noise_figure_data(ref, noise_check, args.reference_region,
@@ -1328,6 +1414,7 @@ def run_simulation(args):
                        **({'noise_correlation_fwhm_pixels': [float(v) for v in noise_check['fwhm_pixels']],
                            'noise_correlation_pa_deg': float(noise_check['pa_deg'])} if noise_check else {}),
                        **({'reference_image': ref['path'], 'reference_region_centre_pixels': ref['region_centre'],
+                           'reference_noise_radius_deg': ref['radius_deg'],
                            'reference_correlation_fwhm_pixels': [float(v) for v in ref['correlation_fwhm_pixels']],
                            'reference_masked_fraction': ref['masked']} if reference else {})})
         # One block per epoch, up to three lines and a blank line after: image, noise or peaks, source image
@@ -1338,7 +1425,7 @@ def run_simulation(args):
         if noise_check:
             msg(f"    Noise correlation / {'reference' if reference else 'beam'} FWHM {noise_check['ratio'][0]:.2f} "
                 f"major, {noise_check['ratio'][1]:.2f} minor"
-                + (f"; {ref['masked'] * 100:.1f}% of the noise region masked as sources" if reference else ""))
+                + (f"; {ref['masked'] * 100:.1f}% of the noise region masked as emission" if reference else ""))
         if flat:
             # The realised peak scatter in rms before the flux scale; k when f_frac = 0.
             msg(f"    Peak scatter {np.std(peak - fluxes) / field_rms:.3f} rms"
@@ -1352,7 +1439,9 @@ def run_simulation(args):
         'mode': args.mode, 'n_images': n_images, 'n_sources': args.n_sources, 'image_size': image_size,
         'pixel_scale_arcsec': pixel_scale, 'cadence_days': None if reference else args.cadence_days,
         'seed': args.seed, 'reference_images': [r['path'] for r in references] if reference else None,
-        'reference_region': args.reference_region['text'] if reference else None,
+        'reference_region': args.reference_region['text'] if reference and args.reference_region else None,
+        'reference_noise_radius_deg': (references[0]['radius_deg'] if reference and not args.reference_region
+                                       else None),
         'noise_max_lag_bmaj': args.max_lag if args.mode in ('noise', 'reference') else None,
         'noise_variation': None if flat else args.noise_variation,
         'noise_variation_fwhm_pixels': None if flat else args.noise_variation_fwhm * image_size,
@@ -1569,9 +1658,14 @@ def parse_args():
                              'phase centre, frequency, date, beam, rms and noise autocorrelation replace -i, -r, '
                              '--rms-variation, --cadence-days and the drawn beams; the size is still -s')
     parser.add_argument('--reference-region', default=None, metavar='"CENTRE SIZE"',
-                        help='reference mode, required: the source-free box whose noise is measured in every '
-                             'image, one quoted string: a centre as RA Dec colon separated or as 0-based pixel x y, '
-                             'and a side length in pixels, e.g. "17:27:43.3 -16:12:04 400" or "2048 1800 400"')
+                        help='reference mode: a source-free box to measure the noise of every image in, instead of '
+                             'the default (as the source finder: emission masked, within --noise-radius); one '
+                             'quoted string, a centre as RA Dec colon separated or as 0-based pixel x y, and a side '
+                             'length in pixels, e.g. "17:27:43.3 -16:12:04 400" or "2048 1800 400"')
+    parser.add_argument('--noise-radius', type=float, default=None, metavar='DEG',
+                        help='reference mode without --reference-region: the radius of the image centre the noise '
+                             'is measured within, in degrees (default: the primary beam\'s half-power radius at the '
+                             'image frequency, as the source finder uses)')
     parser.add_argument('--max-lag', type=float, default=NOISE_CHECK_MAX_LAG,
                         help='noise and reference modes: largest lag of the measured noise autocorrelation, in '
                              'BMAJ, capped at a quarter of the noise field\'s side (default '
@@ -1667,8 +1761,10 @@ def parse_args():
         parser.error('--noise-variation must be >= 0 and --noise-variation-fwhm positive')
     if (args.mode == 'reference') != (args.reference is not None):
         parser.error('--reference is required by, and only used in, reference mode')
-    if (args.mode == 'reference') != (args.reference_region is not None):
-        parser.error('--reference-region is required by, and only used in, reference mode')
+    if args.mode != 'reference' and (args.reference_region is not None or args.noise_radius is not None):
+        parser.error('--reference-region and --noise-radius are only used in reference mode')
+    if args.reference_region is not None and args.noise_radius is not None:
+        parser.error('give --reference-region (a box) or --noise-radius (a radius), not both')
     if args.max_lag <= 0:
         parser.error('--max-lag must be positive')
     if args.reference_region is not None:

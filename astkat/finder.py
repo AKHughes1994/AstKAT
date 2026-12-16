@@ -299,9 +299,15 @@ def find_components(snr, labels, beam_cov, half, compare, snr_threshold, options
     return px, py, island, too_large | (n_components > max_components)
 
 
-def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, options=None, rms=None):
+def primary_beam_radius(frequency_hz):
+    """MeerKAT primary beam's half-power radius at a frequency, degrees (PB_FWHM_1500 scaled as 1 / frequency)."""
+    return 0.5 * PB_FWHM_1500 * (1.5e9 / frequency_hz) / 60.0
+
+
+def measure_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, options=None, rms=None,
+                  radius_deg=None):
     """
-    The rms map and the noise correlation of an image, as find_sources measures them.
+    The rms map of an image, and the noise correlation within a radius of its centre, emission masked.
 
     Parameters
     ----------
@@ -310,20 +316,21 @@ def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, optio
     beam : tuple
         (bmaj, bmin) in pixels and bpa in degrees East of North.
     pixel_scale, frequency_hz : float
-        Arcsec per pixel, and the frequency that sets the primary beam's half-power radius, within which the
-        noise correlation is measured.
+        Arcsec per pixel, and the frequency that sets the default radius.
     snr_threshold : float
         Emission peaking at or above this is masked out of the noise.
     options : dict or None
         Overrides of DEFAULTS (thresh_isl and box_beams are used).
     rms : float or None
         A fixed rms instead of the measured map.
+    radius_deg : float or None
+        Radius of the region the correlation is measured in; None takes the primary beam's half-power radius.
 
     Returns
     -------
-    sigma : ndarray of float32, shape (ny, nx)
-    acf : ndarray
-        From gaussfit.noise_correlation; NoiseModel(acf) is the weighting gaussfit.py takes.
+    dict
+        sigma (float32 rms map), acf (from gaussfit.noise_correlation), inside (bool, the pixels within the
+        radius), used (bool, those of them unmasked and finite) and radius_deg.
     """
     options = {**DEFAULTS, **(options or {})}
     beam_cov = beam_covariance(*beam)
@@ -335,8 +342,29 @@ def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, optio
     else:
         sigma = np.full(image.shape, rms, dtype=np.float32)
         detected = emission_mask(image / sigma, beam_cov, snr_threshold, options['thresh_isl'])
-    radius = 0.5 * PB_FWHM_1500 * (1.5e9 / frequency_hz) * 60.0 / pixel_scale
-    return sigma, noise_correlation(image / sigma, ~detected & finite, radius)
+    radius_deg = primary_beam_radius(frequency_hz) if radius_deg is None else radius_deg
+    radius = radius_deg * 3600.0 / pixel_scale
+    ny, nx = image.shape
+    y, x = np.ogrid[:ny, :nx]
+    inside = np.hypot(x - nx / 2, y - ny / 2) <= radius
+    used = inside & ~detected & finite
+    return {'sigma': sigma, 'acf': noise_correlation(image / sigma, used, radius), 'inside': inside, 'used': used,
+            'radius_deg': radius_deg}
+
+
+def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, options=None, rms=None):
+    """
+    The rms map and the noise correlation of an image, as find_sources measures them (measure_noise, within the
+    primary beam's half-power radius).
+
+    Returns
+    -------
+    sigma : ndarray of float32, shape (ny, nx)
+    acf : ndarray
+        From gaussfit.noise_correlation; NoiseModel(acf) is the weighting gaussfit.py takes.
+    """
+    noise = measure_noise(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    return noise['sigma'], noise['acf']
 
 
 # ============================================================================
