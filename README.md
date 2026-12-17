@@ -130,7 +130,7 @@ Give a row its own systematic position error, such as the scatter from a confusi
 |---|---|
 | `results/` | `fit_summary.txt`; `offsets_translations_allepochs.csv` (the shift of each epoch); `target_<name>.csv` (corrected target positions) and its covariance; `matched_catalog_<project>.npz` (the matched sources) |
 | `plots/` | Diagnostic figures (PNG and PDF) for the fit, the offsets and the target |
-| `pybdsf_files/` | Source catalogue for each epoch and the deep image (PyBDSF's columns, from either finder) |
+| `extract_files/` | Source catalogue for each epoch and the deep image (PyBDSF's columns, from either finder) |
 | `astkat_files/` | `astkat.yaml` (the project settings) and intermediate catalogues |
 | `logs/` | A log of each step |
 

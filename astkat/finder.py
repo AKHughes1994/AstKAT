@@ -42,7 +42,7 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS, FITSFixedWarning
 from astropy.wcs.utils import proj_plane_pixel_scales
-from scipy.ndimage import (binary_dilation, distance_transform_edt, find_objects, label, maximum,
+from scipy.ndimage import (binary_dilation, distance_transform_edt, find_objects, gaussian_filter, label, maximum,
                            maximum_position, uniform_filter)
 from scipy.stats import norm
 
@@ -97,6 +97,11 @@ RMS_BLOCKS = 9                   # rms box computed as this many blocks a side (
 MIN_COVERAGE = 0.1               # an rms box with less than this share of usable pixels takes its nearest neighbour's
 CLIP = 3.0                       # rms clip, in rms
 MASK_FRACTION = 0.5              # emission is masked out to this fraction of the rms
+SEED_BOXES = 3                   # the first rms's median is taken over boxes this many rms boxes a side
+HALO_SIGMA = 3.0                 # masks grow into connected beam-smoothed |SNR| this far above its noise ...
+HALO_BEAMS = 10.0                # ... up to this many beam FWHM beyond the beam ellipse
+BRIGHT_N = 20                    # rms diagnostic: the rms about this many brightest components ...
+BRIGHT_RADIUS = 5.0              # ... within this many beam FWHM, over the field's median
 
 
 # ============================================================================
@@ -137,6 +142,33 @@ def rms_blocks(image, use, box, clip_sigma=None):
     return upsample(sigma, block, image.shape)
 
 
+def robust_negative_rms(image, finite, box):
+    """
+    A first rms from the negative pixels by their median, in boxes of box pixels (float32, every pixel).
+
+    The median of |x| over a box's negative pixels is 0.6745 rms for Gaussian noise and moves little when a
+    negative bowl covers part of the box, which an rms of the same pixels would not survive; it seeds the clipped
+    rms of noise_map. Boxes with too few negative pixels take the nearest covered box's value.
+    """
+    ny, nx = image.shape
+    n_rows, n_cols = -(-ny // box), -(-nx // box)
+    sigma = np.full((n_rows, n_cols), np.nan)
+    for i in range(n_rows):
+        strip = np.full((box, n_cols * box), np.nan, dtype=np.float32)
+        rows = image[i * box:(i + 1) * box]
+        strip[:rows.shape[0], :nx] = np.where((rows < 0) & finite[i * box:(i + 1) * box], -rows, np.nan)
+        blocks = strip.reshape(box, n_cols, box).transpose(1, 0, 2).reshape(n_cols, -1)
+        enough = np.isfinite(blocks).mean(axis=1) >= MIN_COVERAGE / 2.0
+        if enough.any():
+            sigma[i, enough] = np.nanmedian(blocks[enough], axis=1) / norm.ppf(0.75)
+    covered = np.isfinite(sigma)
+    if not covered.any():
+        return np.full(image.shape, np.nan, dtype=np.float32)
+    if not covered.all():
+        sigma = sigma[tuple(distance_transform_edt(~covered, return_distances=False, return_indices=True))]
+    return upsample(sigma, box, image.shape)
+
+
 def upsample(coarse, block, shape):
     """Bilinear interpolation of a map at block centres to every pixel (float32), a strip of rows at a time."""
     ny, nx = shape
@@ -159,40 +191,73 @@ def upsample(coarse, block, shape):
 
 def emission_mask(snr, beam_cov, snr_threshold, thresh_isl):
     """
-    Islands of snr >= thresh_isl peaking at >= snr_threshold, each grown by a beam ellipse.
+    Pixels to leave out of the rms: emission and the negative bowls and halos about it.
 
-    A Gaussian of peak rho falls to thresh_isl at sqrt(2 ln(rho / thresh_isl)) beam sigmas and to MASK_FRACTION
-    at sqrt(2 ln(rho / MASK_FRACTION)); each island is grown by the difference, exact for a point source.
+    Islands of |snr| >= thresh_isl peaking at |snr| >= snr_threshold, of either sign (a negative bowl beside a
+    bright source is as far from noise as the source), are each grown by a beam ellipse: a Gaussian of peak rho
+    falls to thresh_isl at sqrt(2 ln(rho / thresh_isl)) beam sigmas and to MASK_FRACTION at
+    sqrt(2 ln(rho / MASK_FRACTION)), and the island grows by the difference, exact for a point source. A source
+    is often wider than that (a resolved core, a halo, sidelobe spokes), so the mask then grows further into
+    connected pixels where the beam-smoothed |snr| stays HALO_SIGMA above its own noise, up to HALO_BEAMS beam
+    FWHM beyond the ellipse.
     """
-    labels, n = label(snr >= thresh_isl, structure=EIGHT_CONNECTED)
     mask = np.zeros(snr.shape, dtype=bool)
     precision = np.linalg.inv(beam_cov)
     sigma_major = np.sqrt(np.linalg.eigvalsh(beam_cov)[1])
-    for i, (slc, peak) in enumerate(zip(find_objects(labels), maximum(snr, labels, np.arange(1, n + 1))), 1):
-        if peak < snr_threshold:
-            continue
-        grow = np.sqrt(2.0 * np.log(peak / MASK_FRACTION)) - np.sqrt(2.0 * np.log(peak / thresh_isl))
-        half = max(int(np.ceil(grow * sigma_major)), 1)
-        dy, dx = np.mgrid[-half:half + 1, -half:half + 1]
-        element = precision[0, 0] * dx ** 2 + 2.0 * precision[0, 1] * dx * dy + precision[1, 1] * dy ** 2 <= grow ** 2
-        element[half, half] = True
-        ys = slice(max(slc[0].start - half, 0), slc[0].stop + half)
-        xs = slice(max(slc[1].start - half, 0), slc[1].stop + half)
-        mask[ys, xs] |= binary_dilation(labels[ys, xs] == i, structure=element)
-    return mask
+    for signed in (snr, -snr):
+        labels, n = label(signed >= thresh_isl, structure=EIGHT_CONNECTED)
+        for i, (slc, peak) in enumerate(zip(find_objects(labels), maximum(signed, labels, np.arange(1, n + 1))), 1):
+            if peak < snr_threshold:
+                continue
+            grow = np.sqrt(2.0 * np.log(peak / MASK_FRACTION)) - np.sqrt(2.0 * np.log(peak / thresh_isl))
+            half = max(int(np.ceil(grow * sigma_major)), 1)
+            dy, dx = np.mgrid[-half:half + 1, -half:half + 1]
+            element = (precision[0, 0] * dx ** 2 + 2.0 * precision[0, 1] * dx * dy + precision[1, 1] * dy ** 2
+                       <= grow ** 2)
+            element[half, half] = True
+            ys = slice(max(slc[0].start - half, 0), slc[0].stop + half)
+            xs = slice(max(slc[1].start - half, 0), slc[1].stop + half)
+            mask[ys, xs] |= binary_dilation(labels[ys, xs] == i, structure=element)
+    if not mask.any():
+        return mask
+
+    # Halos: smoothing over the beam lifts coherent faint emission (or a bowl) above the smoothed noise
+    smoothed = gaussian_filter(snr.astype(np.float32), np.sqrt(np.linalg.eigvalsh(beam_cov)), mode='constant')
+    off = smoothed[~mask][::17]                                   # a sample is plenty for a robust spread
+    noise = 1.4826 * np.median(np.abs(off - np.median(off)))
+    np.abs(smoothed, out=smoothed)
+    halo = label(smoothed >= HALO_SIGMA * noise, structure=EIGHT_CONNECTED)[0]
+    del smoothed
+    touching = np.unique(halo[mask])
+    halo = np.isin(halo, touching[touching > 0])
+    # Within HALO_BEAMS of the ellipse-grown mask, by distance on a grid of about a beam sigma
+    step = max(1, int(sigma_major))
+    ny, nx = mask.shape
+    padded = np.zeros((-(-ny // step) * step, -(-nx // step) * step), dtype=bool)
+    padded[:ny, :nx] = mask
+    coarse = padded.reshape(padded.shape[0] // step, step, -1, step).any(axis=(1, 3))
+    del padded
+    reach = HALO_BEAMS * np.sqrt(8.0 * np.log(2.0)) * sigma_major / step
+    near = (distance_transform_edt(~coarse) <= reach)[np.arange(ny)[:, None] // step, np.arange(nx)[None] // step]
+    return mask | (halo & near)
 
 
 def noise_map(image, finite, beam_cov, box, snr_threshold, thresh_isl):
     """
-    Local rms (float32) and the emission mask.
+    Local rms (float32) and the mask the rms was taken off.
 
-    A first rms about zero from the negative pixels (emission is positive) finds the emission; the rms is then
-    taken from both signs off the emission, clipped at CLIP and corrected for the clip's truncation.
+    A first rms about zero from the negative pixels (emission is positive), seeded by their median
+    (robust_negative_rms, over SEED_BOXES boxes a side so a bowl is a small share) and clipped at CLIP so the
+    deepest bowls do not inflate it, finds the emission and the
+    bowls (emission_mask); the rms is then taken from both signs off the mask, clipped at CLIP. Each clipped rms is
+    corrected for the clip's truncation.
     """
-    negative = rms_blocks(image, (image < 0) & finite, box)
-    detected = emission_mask(image / negative, beam_cov, snr_threshold, thresh_isl)
     truncation = np.float32(np.sqrt(1.0 - 2.0 * CLIP * norm.pdf(CLIP) / (2.0 * norm.cdf(CLIP) - 1.0)))
-    sigma = negative
+    negative = (image < 0) & finite
+    sigma = robust_negative_rms(image, finite, SEED_BOXES * box)
+    for _ in range(3):
+        sigma = rms_blocks(image, negative, box, clip_sigma=sigma) / truncation
+    detected = emission_mask(image / sigma, beam_cov, snr_threshold, thresh_isl)
     for _ in range(3):
         sigma = rms_blocks(image, ~detected & finite, box, clip_sigma=sigma) / truncation
     return sigma, detected
@@ -337,8 +402,9 @@ def measure_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, opt
     Returns
     -------
     dict
-        sigma (float32 rms map), acf (from gaussfit.noise_correlation), inside (bool, the pixels within the
-        radius), used (bool, those of them unmasked and finite) and radius_deg.
+        sigma (float32 rms map), acf (from gaussfit.noise_correlation), masked (bool, the pixels left out of the
+        rms: emission, bowls and halos), inside (bool, the pixels within the radius), used (bool, those of them
+        unmasked and finite) and radius_deg.
     """
     options = {**DEFAULTS, **(options or {})}
     beam_cov = beam_covariance(*beam)
@@ -356,8 +422,8 @@ def measure_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, opt
     y, x = np.ogrid[:ny, :nx]
     inside = np.hypot(x - nx / 2, y - ny / 2) <= radius
     used = inside & ~detected & finite
-    return {'sigma': sigma, 'acf': noise_correlation(image / sigma, used, radius), 'inside': inside, 'used': used,
-            'radius_deg': radius_deg}
+    return {'sigma': sigma, 'acf': noise_correlation(image / sigma, used, radius), 'masked': detected,
+            'inside': inside, 'used': used, 'radius_deg': radius_deg}
 
 
 def image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold=4.0, options=None, rms=None):
@@ -400,7 +466,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     rms : float or None
         A fixed rms instead of the measured map (simulated images of known noise).
     return_maps : bool
-        Also return the SNR map, the island labels and the rms map, for plot.finder_field_figure and rms_file.
+        Also return the SNR map, the island labels, the rms map and the rms mask, for plot.finder_field_figure,
+        rms_file and the rms diagnostics.
 
     Returns
     -------
@@ -419,7 +486,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
         status                       'single', 'blend' (fitted jointly in its island) or 'flagged' (not fitted;
                                      x, y at its brightest pixel, peak and snr there, the rest NaN)
     and effective_beam, the effective beam's (2, 2) pixel covariance. With return_maps, also a dict of snr
-    (float32), labels (int, 0 outside islands) and rms (float32, image units), the maps the components came from.
+    (float32), labels (int, 0 outside islands), rms (float32, image units) and masked (bool, left out of the rms),
+    the maps the components came from.
     """
     options = {**DEFAULTS, **(options or {})}
     beam_cov = beam_covariance(*beam)
@@ -427,7 +495,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
                    region=options['fit_region'])
 
     # 1. Noise: the rms map, then R from the noise off the emission within the primary beam's half-power radius
-    sigma, acf = image_noise(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    noise = measure_noise(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms)
+    sigma, acf = noise['sigma'], noise['acf']
     image = np.where(np.isfinite(image), image, 0.0).astype(np.float32)
     snr = image / sigma
     weighting = NoiseModel(acf, options['fit'], options['gls_floor'])
@@ -498,7 +567,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     out['rms'] = sigma[py, px].astype(float)
     out['snr'] = out['peak'] / out['rms']
     catalogue = {**out, 'island': island, 'n_components': n_components, 'status': status, 'effective_beam': effective}
-    maps = {'snr': snr, 'labels': labels, 'rms': np.broadcast_to(np.float32(sigma), snr.shape)}
+    maps = {'snr': snr, 'labels': labels, 'rms': np.broadcast_to(np.float32(sigma), snr.shape),
+            'masked': noise['masked']}
     return (catalogue, maps) if return_maps else catalogue
 
 
@@ -584,6 +654,32 @@ def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz, beam_shape=
     return len(table)
 
 
+def log_rms(catalogue, maps, beam, log):
+    """
+    Log the rms map the fits used: its range, the share of pixels masked out of it, and the rms about the brightest
+    components (median within BRIGHT_RADIUS beam FWHM of the BRIGHT_N brightest) over the field's median. A ratio
+    well above 1 means bowls or halos about bright sources are still inflating the rms there.
+    """
+    rms, valid = maps['rms'], np.isfinite(maps['rms']) & (maps['rms'] > 0)
+    if not valid.any():
+        return
+    field = np.median(rms[valid])
+    log(f"rms map: median {1e6 * field:.1f}, min {1e6 * rms[valid].min():.1f}, max {1e6 * rms[valid].max():.1f} "
+        f"uJy/beam; {100 * maps['masked'][valid].mean():.1f}% of pixels masked out of it")
+    fitted = np.flatnonzero((catalogue['status'] != 'flagged') & np.isfinite(catalogue['snr']))
+    if fitted.size:
+        top = fitted[np.argsort(catalogue['snr'][fitted])[::-1][:BRIGHT_N]]
+        r = int(np.ceil(BRIGHT_RADIUS * beam[0]))
+        ny, nx = rms.shape
+        near = []
+        for x, y in zip(np.rint(catalogue['x'][top]).astype(int), np.rint(catalogue['y'][top]).astype(int)):
+            dy, dx = np.ogrid[max(y - r, 0) - y:min(y + r + 1, ny) - y, max(x - r, 0) - x:min(x + r + 1, nx) - x]
+            cut = rms[max(y - r, 0):y + r + 1, max(x - r, 0):x + r + 1][dx ** 2 + dy ** 2 <= r ** 2]
+            near.append(np.median(cut))
+        log(f"rms about the {top.size} brightest (within {BRIGHT_RADIUS:g} beams) over the field median: "
+            f"median {np.median(near) / field:.2f}, max {np.max(near) / field:.2f}")
+
+
 def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg, zoom_radius_deg=None,
                   rms_file=None):
     """
@@ -612,11 +708,7 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
     catalogue, maps = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms,
                                    return_maps=True)
     del image
-    # The rms map the fits used, over the image's valid pixels
-    sigma = maps['rms'][np.isfinite(maps['rms']) & (maps['rms'] > 0)]
-    if sigma.size:
-        log(f"rms map: median {1e6 * np.median(sigma):.1f}, min {1e6 * sigma.min():.1f}, "
-            f"max {1e6 * sigma.max():.1f} uJy/beam")
+    log_rms(catalogue, maps, beam, log)
     n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz, settings['beam_shape'])
     if rms_file is not None:
         # The rms map on the image's celestial grid, with its beam and units

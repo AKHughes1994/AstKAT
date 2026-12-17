@@ -33,7 +33,7 @@ except ImportError:
     from finder import DEFAULTS as FINDER_DEFAULTS
 
 
-PROJECT_DIRECTORIES = ('pybdsf_files', 'astkat_files', 'plots', 'results', 'logs')
+PROJECT_DIRECTORIES = ('extract_files', 'astkat_files', 'plots', 'results', 'logs')
 
 
 # ============================================================================

@@ -34,7 +34,7 @@ except ImportError:
 
 
 CONFIG_FILE = Path('astkat_files') / 'astkat.yaml'
-CATALOG_DIR = Path('pybdsf_files')
+CATALOG_DIR = Path('extract_files')
 OUTPUT_DIR = Path('astkat_files')
 RESULTS_DIR = Path('results')
 
@@ -144,6 +144,8 @@ def main():
     deep_name = f"catalog_deep_{project_name}"
     prefix, suffix = "catalog_", f"_{project_name}"
 
+    if not CATALOG_DIR.exists() and Path('pybdsf_files').exists():
+        raise SystemExit(f"The catalogue folder is now {CATALOG_DIR}/; rename it: mv pybdsf_files {CATALOG_DIR}")
     for cat_file in sorted(CATALOG_DIR.glob('catalog_*.fits')):
         msg(f"Converting {cat_file.stem}")
         # Every deep source becomes a row of the matched catalogue, so a spurious one costs a row matched

@@ -617,13 +617,13 @@ def completeness_with_truth(config, results, in_fit, sources):
 
     # Misses are traced through the per-epoch PyBDSF catalogues; a catalogue simulation has none.
     cause = np.full(detected.shape, -1)
-    traced = all((Path('pybdsf_files') / f'catalog_{t}_{project}.fits').exists() for t in obs_isot)
+    traced = all((Path('extract_files') / f'catalog_{t}_{project}.fits').exists() for t in obs_isot)
     if not traced:
         msg("  No per-epoch source catalogues: misses are not traced to a stage")
     for e in np.nonzero((~detected).any(axis=0))[0] if traced else []:
         missed = np.nonzero(~detected[:, e])[0]
         position = true_xy[missed] + injected[e]
-        with fits.open(Path('pybdsf_files') / f'catalog_{obs_isot[e]}_{project}.fits') as hdul:
+        with fits.open(Path('extract_files') / f'catalog_{obs_isot[e]}_{project}.fits') as hdul:
             raw = tangent_plane_arcsec(hdul[1].data['RA'], hdul[1].data['DEC'], phase_centre)
         # The matching region of matching.match_epochs: the epoch's beam ellipse scaled by 2 match_threshold.
         in_raw = (cKDTree(beam_frame(raw, *beams[e])).query(beam_frame(position, *beams[e]))[0] < match_threshold

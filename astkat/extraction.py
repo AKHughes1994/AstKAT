@@ -12,8 +12,8 @@ Usage
     python extraction.py
 
 Writes
-    pybdsf_files/catalog_{DATE-OBS}_{project}.fits   one source list per epoch (either finder)
-    pybdsf_files/catalog_deep_{project}.fits         source list of the deep image
+    extract_files/catalog_{DATE-OBS}_{project}.fits  one source list per epoch (either finder)
+    extract_files/catalog_deep_{project}.fits        source list of the deep image
     results/observation_properties.json              per-epoch metadata, in time order
 """
 
@@ -54,7 +54,7 @@ warnings.filterwarnings("ignore", message=r"Number of calls to function has reac
 
 
 CONFIG_FILE = Path('astkat_files') / 'astkat.yaml'
-CATALOG_DIR = Path('pybdsf_files')
+CATALOG_DIR = Path('extract_files')
 RESULTS_DIR = Path('results')
 
 DEEP_SNR_THRESHOLD = 7.0        # detection threshold for the deep image (either finder), as THRESHOLDS.snr_threshold
@@ -465,6 +465,8 @@ def extract_sources_from_images():
             sys.exit("PyBDSF is not installed; install it with: pip install 'astkat[extraction]' (see README), "
                      "or set EXTRACTION.method to 'astkat' for AstKAT's own finder")
     msg(f"Source finder: {'AstKAT finder' if settings['method'] == 'astkat' else 'PyBDSF'} (EXTRACTION.method)")
+    if not CATALOG_DIR.exists() and Path('pybdsf_files').exists():
+        sys.exit(f"The catalogue folder is now {CATALOG_DIR}/; rename it: mv pybdsf_files {CATALOG_DIR}")
     for d in (CATALOG_DIR, RESULTS_DIR):
         if not d.exists():
             raise FileNotFoundError(f"Directory {d} not found; run initialise.py first")
