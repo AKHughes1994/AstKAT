@@ -619,7 +619,7 @@ def completeness_with_truth(config, results, in_fit, sources):
     cause = np.full(detected.shape, -1)
     traced = all((Path('pybdsf_files') / f'catalog_{t}_{project}.fits').exists() for t in obs_isot)
     if not traced:
-        msg("  No per-epoch PyBDSF catalogues: misses are not traced to a stage")
+        msg("  No per-epoch source catalogues: misses are not traced to a stage")
     for e in np.nonzero((~detected).any(axis=0))[0] if traced else []:
         missed = np.nonzero(~detected[:, e])[0]
         position = true_xy[missed] + injected[e]
@@ -656,6 +656,7 @@ def completeness_with_truth(config, results, in_fit, sources):
            'measured': frac_measured, 'measured_err': binomial_error(frac_measured, n_measured),
            'n': n, 'n_measured': n_measured, 'lost': lost, 'threshold': censor,
            'pybdsf_threshold': extraction_settings(results['config'])['snr_threshold'],
+           'finder': 'AstKAT finder' if extraction_settings(results['config'])['method'] == 'astkat' else 'PyBDSF',
            # Without a flux density fit there is no fitted peak noise; the step is then drawn for the rms alone.
            'width': float(results['parameters']['peak_noise']['median']) if 'peak_noise' in results['parameters']
            else 1.0,

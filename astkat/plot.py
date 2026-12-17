@@ -1148,20 +1148,20 @@ def completeness_figure(offsets):
     Detected fraction of source-epoch pairs against true SNR, the step the fit assumes, and where misses arise.
 
     Black points are the fraction measured, detected with a peak at or above
-    the censoring threshold T; grey points the fraction PyBDSF detected at
+    the censoring threshold T; grey points the fraction the source finder (PyBDSF or AstKAT's) detected at
     all; both with binomial 1-sigma errors. The solid line is the step the fit
     assumes for the measured fraction, (1 - e) Phi((SNR - T) / w), and the
     dash-dotted line its step for detection, at t = MCMC.detection_censor_snr. Dashed lines
-    give the fraction of pairs lost at each stage: no PyBDSF source, or a
-    PyBDSF source left unmatched.
+    give the fraction of pairs lost at each stage: no source from the finder, or a
+    source left unmatched. The legend names the finder.
     Written to plots/offsets_completeness.
     """
     c = offsets['truth_sources']['completeness']
     ok = c['n'] > 0
     fig, ax = plt.subplots(figsize=(6.0, 4.2))
     ax.errorbar(c['snr_centre'][ok], c['completeness'][ok], yerr=c['completeness_err'][ok], fmt='.', ms=4,
-                color=MUTED_COLOUR, ecolor=MUTED_COLOUR, elinewidth=0.7, capsize=0, label='Detected by PyBDSF',
-                zorder=3)
+                color=MUTED_COLOUR, ecolor=MUTED_COLOUR, elinewidth=0.7, capsize=0,
+                label=f"Detected by {c.get('finder', 'PyBDSF')}", zorder=3)
     ax.errorbar(c['snr_centre'][ok], c['measured'][ok], yerr=c['measured_err'][ok], fmt='.', ms=4,
                 color=DATA_COLOUR, ecolor=DATA_COLOUR, elinewidth=0.7, capsize=0,
                 label=f"Measured, peak $\\geq$ {c['threshold']:g} rms", zorder=4)
@@ -1170,7 +1170,8 @@ def completeness_figure(offsets):
                   rf"$k = {c['width']:.2f}$, $f_{{\rm frac}} = {c['flux_fractional']:.3f}$")
     ax.plot(c['model_snr'], c['model_detected'], '-.', color=MODEL_COLOUR, lw=1.3, zorder=2,
             label=rf"Detection step, $t = {c['detect_threshold']:g}$ rms")
-    styles = {'pybdsf': ('Lost: no PyBDSF source', '0.6'), 'matching': ('Lost: matching', HIGHLIGHT_COLOUR)}
+    styles = {'pybdsf': (f"Lost: no {c.get('finder', 'PyBDSF')} source", '0.6'),
+              'matching': ('Lost: matching', HIGHLIGHT_COLOUR)}
     for name, lost in c['lost'].items():
         ax.plot(c['snr_centre'][ok], lost[ok], '--', marker='.', ms=3, color=styles[name][1], lw=1.0,
                 label=styles[name][0], zorder=1)
