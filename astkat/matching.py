@@ -20,7 +20,7 @@ Writes
         the final match (refined for a deep reference), and original_ra_deg
         and original_dec_deg, its position in the reference catalogue.
     results/false_matches_{project}.json
-        chance matches by detection SNR and per epoch (false_match_rate)
+        chance matches by each detection's SNR and per epoch (false_match_rate)
     results/variable_sources_{project}.csv
         one row per variable source: position, detections, median peak and
         SNR, variability significance (sigma)
@@ -65,7 +65,7 @@ RESULTS_DIR = Path('results')
 RA, DEC = column_index('ra_deg'), column_index('dec_deg')
 FLUX, RMS, SNR = column_index('peak_flux_Jy'), column_index('rms_Jy'), column_index('snr')
 NEIGHBOUR_BEAMS = 2.0      # a matched source closer than this many BMAJ counts as a neighbour
-SELECTION_SNR_EDGES = (0.0, 5.0, 10.0, 30.0, 100.0, 1000.0, np.inf)   # median detected SNR bins of the selection table
+SELECTION_SNR_EDGES = (0.0, 5.0, 10.0, 30.0, 100.0, np.inf)   # SNR bins of the chance-match and selection tables
 VARIABILITY_CLIP = 5.0          # a flux this many robust deviations from its band's median is a failed fit, not variability
 PEAK_NOISE_SNR = (10.0, 30.0)   # sources whose peak scatter measures k: untruncated, flux scale negligible
 PEAK_NOISE_MIN_DETECTIONS = 10  # ... each detected at least this often
@@ -243,7 +243,7 @@ def false_match_rate(ref_ra, ref_dec, catalog, epoch_files, ref_epoch, phase_cen
     The reference positions are shifted by FALSE_SHIFT_BMAJ times the epoch's BMAJ in FALSE_DIRECTIONS directions,
     far enough that no source matches itself while the local source density is kept. Every epoch source within
     match_threshold of a shifted reference (as match_epochs measures it) is a chance match; their mean over the
-    directions, binned by the source's SNR (SELECTION_SNR_EDGES), is the number of the real matches expected to be
+    directions, binned by the detection's own SNR (SELECTION_SNR_EDGES), is the number of the real matches expected to be
     false. Shifted references near the field's edge see fewer sources, so the rate is slightly low there. The
     reference epoch, matched to itself, is left out.
 
@@ -288,19 +288,21 @@ def false_match_rate(ref_ra, ref_dec, catalog, epoch_files, ref_epoch, phase_cen
 
 
 def log_false_matches(rates):
-    """Log false_match_rate's result: by detection SNR, then the epochs' spread."""
-    msg(f"Chance matches (reference shifted {FALSE_SHIFT_BMAJ:g} BMAJ, {FALSE_DIRECTIONS} directions), by "
-        f"detection SNR:")
+    """Log false_match_rate's result: by each detection's SNR, then the epochs' spread."""
+    msg(f"Chance matches: every epoch matched again against the reference list shifted {FALSE_SHIFT_BMAJ:g} BMAJ "
+        f"({FALSE_DIRECTIONS} directions)")
+    msg("  Counts are detections (one per source per epoch), binned by each detection's own SNR in its epoch;")
+    msg("  for bright detections the fraction is an upper bound, as their true counterpart would win the match")
     labels = snr_labels()
     matched, expected = np.array(rates['matched']), np.array(rates['expected_false'])
     with np.errstate(all='ignore'):
-        rows = [('Matched', [f"{m:.0f}" for m in np.append(matched, matched.sum())]),
-                ('Expected false', [f"{x:.1f}" for x in np.append(expected, expected.sum())]),
-                ('False fraction', [f"{100 * f:.2f}%" if np.isfinite(f) else '.'
+        rows = [('Detections matched', [f"{m:.0f}" for m in np.append(matched, matched.sum())]),
+                ('Chance (expected)', [f"{x:.1f}" for x in np.append(expected, expected.sum())]),
+                ('Chance fraction', [f"{100 * f:.2f}%" if np.isfinite(f) else '.'
                                     for f in np.append(expected / matched, expected.sum() / matched.sum())])]
-    msg(f"  {'':<16}" + "".join(f"{label:>10}" for label in labels))
+    msg(f"  {'':<20}" + "".join(f"{label:>10}" for label in labels))
     for label, values in rows:
-        msg(f"  {label:<16}" + "".join(f"{v:>10}" for v in values))
+        msg(f"  {label:<20}" + "".join(f"{v:>10}" for v in values))
     fraction = np.array([e['expected_false'] / max(e['matched'], 1) for e in rates['epochs']])
     if fraction.size:
         worst = rates['epochs'][int(np.argmax(fraction))]['file']
@@ -626,7 +628,7 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
         median_snr = bn.nanmedian(catalog[:, :, SNR], axis=1)
     neighbour = nearest_neighbour_beams(catalog) < NEIGHBOUR_BEAMS
     keep = np.isfinite(median_snr)
-    rows = [('Matched', snr_counts(median_snr[keep]))]
+    rows = [('Sources matched', snr_counts(median_snr[keep]))]
     notes = []
 
     def remove(label, passed):
@@ -714,7 +716,9 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
     rows.append(('Kept', snr_counts(median_snr[keep])))
 
     labels = snr_labels()
-    msg("Source selection by median detected SNR:")
+    msg("Source selection")
+    msg("  Counts are sources, binned by each source's median SNR over the epochs it is detected in;")
+    msg("  a source's single detections can be brighter or fainter than its bin")
     msg(f"  {'':<34}" + "".join(f"{label:>10}" for label in labels))
     for label, counts in rows:
         msg(f"  {label:<34}" + "".join(f"{c:>10}" if c else f"{'.':>10}" for c in counts))
