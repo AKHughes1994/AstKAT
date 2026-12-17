@@ -321,13 +321,20 @@ def run_finder(image_path, config, output_file, deep=False, ncores=None, log=msg
     """
     threshold = DEEP_SNR_THRESHOLD if deep else extraction_settings(config)['snr_threshold']
     options = config.get('FINDER') or {}
+    # FINDER save_rms: every image's rms map, or only the first epoch's as a reference (True reads as 'all')
+    save = options.get('save_rms', 'first')
+    if save not in ('all', 'first', True, False, None):
+        raise ValueError(f"FINDER.save_rms must be 'all', 'first' or false, not {save!r}")
+    first = (config.get('EXTRACTION') or {}).get('first_epoch')
+    rms_file = (RESULTS_DIR / 'rms_maps' / f"{Path(image_path).stem}_rms.fits"
+                if save in ('all', True) or (save == 'first' and Path(image_path).name == first) else None)
     log(f"AstKAT finder on {Path(image_path).name}")
     settings = ", ".join([f"snr_threshold={threshold}"] + [f"{k}={v}" for k, v in options.items()])
     for line in textwrap.wrap(settings, 100):
         log(f"  {line}")
     with threadpool_limits(ncores) if ncores and threadpool_limits else nullcontext():
         extract_image(image_path, output_file, threshold, options, fixed_rms(image_path, config, deep), log,
-                      zoom_radius_deg=(config.get('MCMC') or {}).get('max_phase_offset_deg'))
+                      zoom_radius_deg=(config.get('MCMC') or {}).get('max_phase_offset_deg'), rms_file=rms_file)
 
 
 def extract(image_path, config, overwrite=False, deep=False, ncores=None, log=msg):
@@ -463,6 +470,8 @@ def extract_sources_from_images():
             raise FileNotFoundError(f"Directory {d} not found; run initialise.py first")
 
     epoch_images, deep_image = find_images(config)
+    # The first epoch by name, whose rms map FINDER save_rms 'first' keeps; set for this run only, not written
+    config.setdefault('EXTRACTION', {})['first_epoch'] = Path(epoch_images[0]).name
 
     # All epochs must share one phase centre; later steps measure every position relative to it.
     write_phase_centre(common_phase_centre(epoch_images))

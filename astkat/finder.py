@@ -79,7 +79,8 @@ DEFAULTS = {
     'saddle_separate': 3.0,      # a component this many rms above the saddle to a brighter one is separate; below,
                                  # ... two Gaussians against one (BIC) decide
     'size_floor': 0.01,          # chi2_size: fractional systematic on each beam axis width
-    'save_rms': False,           # extraction: write the rms map beside the catalogue as {catalogue}_rms.fits
+    'save_rms': 'first',         # extraction: write rms maps to results/rms_maps/: 'all' images, 'first' (the first
+                                 # ... epoch, a reference) or False
     'field_figures': True,       # extraction: per image, its SNR map and islands painted by outcome, the full field
                                  # ... and a zoom on the joint fit's region (plots/extraction/)
 }
@@ -399,7 +400,7 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     rms : float or None
         A fixed rms instead of the measured map (simulated images of known noise).
     return_maps : bool
-        Also return the SNR map, the island labels and the rms map, for plot.finder_field_figure and save_rms.
+        Also return the SNR map, the island labels and the rms map, for plot.finder_field_figure and rms_file.
 
     Returns
     -------
@@ -583,7 +584,8 @@ def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz, beam_shape=
     return len(table)
 
 
-def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg, zoom_radius_deg=None):
+def extract_image(image_path, output_file, snr_threshold, options=None, rms=None, log=msg, zoom_radius_deg=None,
+                  rms_file=None):
     """
     find_sources on one image file, its catalogue written by write_catalogue; the pipeline's entry point.
 
@@ -600,26 +602,32 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
     zoom_radius_deg : float or None
         With FINDER field_figures, the radius about the phase centre (the reference pixel) the zoomed figure shows
         and the circle drawn; None draws the full field only.
+    rms_file : str, Path or None
+        Write the rms map the fits used here (extraction.py picks the images by FINDER save_rms).
     """
     start = time.perf_counter()
     settings = {**DEFAULTS, **(options or {})}
     figures = settings['field_figures']
     image, beam, pixel_scale, frequency_hz, wcs = read_image(image_path)
-    found = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms,
-                         return_maps=figures or settings['save_rms'])
-    catalogue, maps = found if isinstance(found, tuple) else (found, None)
+    catalogue, maps = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms,
+                                   return_maps=True)
     del image
+    # The rms map the fits used, over the image's valid pixels
+    sigma = maps['rms'][np.isfinite(maps['rms']) & (maps['rms'] > 0)]
+    if sigma.size:
+        log(f"rms map: median {1e6 * np.median(sigma):.1f}, min {1e6 * sigma.min():.1f}, "
+            f"max {1e6 * sigma.max():.1f} uJy/beam")
     n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz, settings['beam_shape'])
-    if settings['save_rms']:
+    if rms_file is not None:
         # The rms map on the image's celestial grid, with its beam and units
         header = wcs.to_header()
         with fits.open(image_path) as hdul:
             for key in ('BMAJ', 'BMIN', 'BPA', 'BUNIT', 'DATE-OBS'):
                 if key in hdul[0].header:
                     header[key] = hdul[0].header[key]
-        rms_file = Path(output_file).with_name(Path(output_file).stem + '_rms.fits')
+        Path(rms_file).parent.mkdir(parents=True, exist_ok=True)
         fits.writeto(rms_file, np.ascontiguousarray(maps['rms'], dtype=np.float32), header, overwrite=True)
-        log(f"rms map: {rms_file}")
+        log(f"rms map saved: {rms_file}")
     if figures:
         try:
             from .plot import finder_field_figure

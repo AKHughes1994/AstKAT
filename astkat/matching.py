@@ -243,8 +243,8 @@ def false_match_rate(ref_ra, ref_dec, catalog, epoch_files, ref_epoch, phase_cen
     The reference positions are shifted by FALSE_SHIFT_BMAJ times the epoch's BMAJ in FALSE_DIRECTIONS directions,
     far enough that no source matches itself while the local source density is kept. Every epoch source within
     match_threshold of a shifted reference (as match_epochs measures it) is a chance match; their mean over the
-    directions, binned by the detection's own SNR (SELECTION_SNR_EDGES), is the number of the real matches expected to be
-    false. Shifted references near the field's edge see fewer sources, so the rate is slightly low there. The
+    directions, binned by the detection's own SNR (SELECTION_SNR_EDGES), is the number of the real matches expected
+    to be false. Shifted references near the field's edge see fewer sources, so the rate is slightly low there. The
     reference epoch, matched to itself, is left out.
 
     Parameters
@@ -777,9 +777,10 @@ def write_variable_sources(catalog, variability, ref_pos, epoch_files, project_n
     variability), their light curves as CSV and as plots.
 
     catalog and epoch_files are the full match, before sources or epochs were removed, so every epoch keeps its
-    place; ref_pos (n_sources, 2) are the reference positions (deg) the match used. The plots' error bars are the
-    variability test's, max(k rms, frac_flux_sys median), with the median over all bands; set-aside detections
-    are marked. Sources that are both variable and have detections set aside are listed as variable only.
+    place; ref_pos (n_sources, 2) are the reference positions (deg) the match used. The plots show flux density and
+    SNR with each detection's own noise, k rms, and the flux-scale systematic (frac_flux_sys times the median) as a
+    band; set-aside detections are marked. Sources that are both variable and have detections set aside are listed
+    as variable only.
     """
     variable, significance, set_aside = (variability[key] for key in ('variable', 'significance', 'set_aside'))
     rows = np.flatnonzero(variable)
@@ -806,9 +807,8 @@ def write_variable_sources(catalog, variability, ref_pos, epoch_files, project_n
         for source, row in enumerate(chosen):
             peak, rms = catalog[row, :, FLUX], catalog[row, :, RMS]
             systematic = frac_flux_sys * abs(np.nanmedian(peak))
-            variable_lightcurve_figure(f"{prefix}_{source:03d}", ref_pos[row, 0], ref_pos[row, 1], dates, peak,
-                                       np.maximum(k * rms, systematic), systematic, significance[row],
-                                       set_aside[row])
+            variable_lightcurve_figure(f"{prefix}_{source:03d}", ref_pos[row, 0], ref_pos[row, 1], dates, peak, rms,
+                                       k, systematic, significance[row], set_aside[row])
     msg(f"Variable sources (compact, single, failed only variability): {len(rows)}, saved {sources_file} and "
         f"{curves_file}")
     msg(f"Sources with detections set aside as failed fits: {len(clipped_rows)}, saved {clipped_file}")
