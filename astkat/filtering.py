@@ -5,8 +5,9 @@ Converts each source list (PyBDSF's, or the AstKAT finder's in PyBDSF's
 columns) to JSON with its epoch's restoring beam and, per source, the
 quantities matching.py's per-source tests use: the Gaussian total flux over
 the peak, the fitted axes over the beam's, the S_Code (an index into
-utils.S_CODES) and, from the AstKAT finder only, the size test Chi2_size
-(NaN otherwise). Epoch catalogues keep every detection, since
+utils.S_CODES) and, from the AstKAT finder only, the size test against the
+beam FINDER.beam_shape names, Chi2_size_header or Chi2_size_effective (NaN
+otherwise). Epoch catalogues keep every detection, since
 matching.py tests each source on its medians over epochs and noise in one
 epoch should never remove a detection. The deep catalogue, which supplies the
 reference source list, keeps only sources at or above THRESHOLDS.snr_threshold.
@@ -62,7 +63,16 @@ def image_beam(image_path):
     return header['BMAJ'], header['BMIN'], ((header['BPA'] + 90) % 180) - 90
 
 
-def convert_catalog(cat_file, beam, snr_threshold=None):
+def size_test(data, beam_shape):
+    """The AstKAT finder's size test against the beam_shape beam, or NaN for PyBDSF's catalogues."""
+    names = data.columns.names
+    for name in (f'Chi2_size_{beam_shape}', 'Chi2_size'):
+        if name in names:
+            return np.asarray(data[name], float)
+    return np.full(len(data), np.nan)
+
+
+def convert_catalog(cat_file, beam, snr_threshold=None, beam_shape='header'):
     """
     Write one PyBDSF source list as JSON, with the beam and the per-source test quantities.
 
@@ -74,10 +84,17 @@ def convert_catalog(cat_file, beam, snr_threshold=None):
         (bmaj_deg, bmin_deg, bpa_deg) of the image.
     snr_threshold : float or None
         Keep only sources with Peak_flux / isl_rms at or above this; None keeps every source.
+    beam_shape : str
+        'header' or 'effective': which of the AstKAT finder's size tests matching's size clip uses. Catalogues
+        written before both were kept fall back to Chi2_size.
     """
     with fits.open(cat_file) as hdul:
         data = hdul[1].data
-        freq = hdul[1].header['FREQ0']
+        header = hdul[1].header
+        freq = header['FREQ0']
+        # The AstKAT finder's effective beam (deg, deg, deg), which matching.py logs against the header beam
+        effective = ([float(header[key]) for key in ('EFF_BMAJ', 'EFF_BMIN', 'EFF_BPA')]
+                     if 'EFF_BMAJ' in header else None)
 
     mask = (np.ones(len(data), dtype=bool) if snr_threshold is None
             else data['Peak_flux'] / data['isl_rms'] >= snr_threshold)
@@ -95,8 +112,8 @@ def convert_catalog(cat_file, beam, snr_threshold=None):
         'maj_ratio': (data['Maj'][mask] / beam[0]).tolist(),
         'min_ratio': (data['Min'][mask] / beam[1]).tolist(),
         's_code': [S_CODES.index(code.strip()) for code in data['S_Code'][mask]],
-        'size_chi2': (data['Chi2_size'][mask].tolist() if 'Chi2_size' in data.columns.names
-                      else [float('nan')] * n_kept),
+        'size_chi2': size_test(data, beam_shape)[mask].tolist(),
+        'effective_beam_deg': effective,
     }
     out_file = OUTPUT_DIR / f"filtered_{cat_file.stem}.json"
     with open(out_file, 'w') as f:
@@ -112,6 +129,9 @@ def main():
         config = yaml.safe_load(f)
     project_name = config['BOOKKEEPING']['project_name']
     deep_image = config['BOOKKEEPING'].get('deep_image', False)
+    beam_shape = (config.get('FINDER') or {}).get('beam_shape', 'header')
+    if beam_shape not in ('header', 'effective'):
+        raise ValueError(f"FINDER.beam_shape must be 'header' or 'effective', not {beam_shape!r}")
 
     # Each catalogue is stored with its own image's restoring beam, against which its sizes are tested.
     beams = epoch_beams()
@@ -125,7 +145,8 @@ def main():
         if cat_file.stem == deep_name:
             if not isinstance(deep_image, str):
                 raise ValueError(f"{cat_file.name} exists but BOOKKEEPING.deep_image is not set")
-            convert_catalog(cat_file, image_beam(deep_image), float(config['THRESHOLDS']['snr_threshold']))
+            convert_catalog(cat_file, image_beam(deep_image), float(config['THRESHOLDS']['snr_threshold']),
+                            beam_shape)
             continue
 
         # Epoch catalogues are named catalog_{DATE-OBS}_{project}.
@@ -133,7 +154,7 @@ def main():
         if obs_isot not in beams:
             raise KeyError(f"{cat_file.name}: DATE-OBS {obs_isot} not in observation_properties.json; "
                            f"re-run extraction.py")
-        convert_catalog(cat_file, beams[obs_isot])
+        convert_catalog(cat_file, beams[obs_isot], beam_shape=beam_shape)
 
 
 if __name__ == "__main__":

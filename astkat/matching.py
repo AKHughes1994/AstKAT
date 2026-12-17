@@ -2,9 +2,11 @@
 AstKAT source matching.
 
 Cross-matches the epoch catalogues against a reference catalogue (the deep
-image if there is one, otherwise THRESHOLDS.ref_index), keeps sources that
-are detected often enough, point-like over their epochs and not variable,
-drops epochs with too few sources, and saves the matched catalogue.
+image if there is one, otherwise THRESHOLDS.ref_index), measures the rate of
+chance matches, keeps sources that are detected often enough, point-like over
+their epochs and not variable, drops epochs with too few sources, and saves
+the matched catalogue. The sources that pass every test but variability are
+written out as variable sources with their light curves.
 
 Usage
     python matching.py
@@ -17,8 +19,17 @@ Writes
         reference_ra_deg and reference_dec_deg, the reference position of
         the final match (refined for a deep reference), and original_ra_deg
         and original_dec_deg, its position in the reference catalogue.
+    results/false_matches_{project}.json
+        chance matches by detection SNR and per epoch (false_match_rate)
+    results/variable_sources_{project}.csv
+        one row per variable source: position, detections, median peak and
+        SNR, variability significance (sigma)
+    results/variable_lightcurves_{project}.csv
+        one row per variable source and epoch: date, frequency, peak, rms
+        and S_Code (NaN where not detected)
 """
 
+import csv
 import json
 from pathlib import Path
 
@@ -56,6 +67,8 @@ REFINE_FLOOR = 0.05             # ... which has this floor per axis, in beam sig
 REFINE_MERGE_BMIN = 0.25        # refined references closer than this many BMIN are one source seen twice
 FWHM_TO_SIGMA = 1.0 / (2.0 * np.sqrt(2.0 * np.log(2.0)))
 SIZE_CHI2_FLOOR = 1e-3          # the size metric's log is taken of at least this
+FALSE_SHIFT_BMAJ = 5.0          # chance matches: the reference list shifted this many BMAJ ...
+FALSE_DIRECTIONS = 8            # ... in this many directions, evenly spaced
 
 
 def load_json(path):
@@ -126,6 +139,32 @@ def epoch_table(cat, phase_centre):
     return np.column_stack([values[name] for name in CATALOG_COLUMNS])
 
 
+def beam_text(cat):
+    """An epoch's header beam and, from the AstKAT finder, its effective beam over it, axis by axis."""
+    bmaj, bmin, bpa = cat['beam_bmaj_deg'][0], cat['beam_bmin_deg'][0], cat['beam_bpa_deg'][0]
+    text = f"header beam {bmaj * 3600:.2f}\" x {bmin * 3600:.2f}\" at {bpa:.0f} deg"
+    effective = cat.get('effective_beam_deg')
+    if effective:
+        text += (f"; effective {effective[0] * 3600:.2f}\" x {effective[1] * 3600:.2f}\" at {effective[2]:.0f} deg,"
+                 f" {effective[0] / bmaj:.3f} x {effective[1] / bmin:.3f} the header's")
+    return text
+
+
+def beam_summary(epoch_files):
+    """Log the effective over the header beam, per axis, over the epochs that have both."""
+    ratios = []
+    for epoch_file in epoch_files:
+        cat = load_json(epoch_file)
+        if cat['ra_deg'] and cat.get('effective_beam_deg'):
+            effective = cat['effective_beam_deg']
+            ratios.append((effective[0] / cat['beam_bmaj_deg'][0], effective[1] / cat['beam_bmin_deg'][0]))
+    if ratios:
+        ratios = np.array(ratios)
+        msg(f"Effective over header beam, {len(ratios)} epochs: " + ", ".join(
+            f"{axis} median {np.median(r):.3f} ({r.min():.3f} to {r.max():.3f})"
+            for axis, r in zip(('major', 'minor'), ratios.T)))
+
+
 def match_epochs(reference, epoch_files, ref_epoch, phase_centre, match_threshold, quiet=False):
     """
     Place each epoch's sources against the reference sources.
@@ -159,6 +198,7 @@ def match_epochs(reference, epoch_files, ref_epoch, phase_centre, match_threshol
             catalog[:, e, :] = table
             if not quiet:
                 msg(f"{epoch_file.name}: reference epoch, {len(table)} sources")
+                msg(f"  {beam_text(cat)}")
             continue
 
         beam = (cat['beam_bmaj_deg'][0], cat['beam_bmin_deg'][0], cat['beam_bpa_deg'][0])
@@ -185,7 +225,79 @@ def match_epochs(reference, epoch_files, ref_epoch, phase_centre, match_threshol
                 + (f", {n_ambiguous} ambiguous" if n_ambiguous else "")
                 + (f", {blended.size} blended" if blended.size else "")
                 + (" (marked A)" if n_ambiguous or blended.size else ""))
+            msg(f"  {beam_text(cat)}")
     return catalog
+
+
+def false_match_rate(ref_ra, ref_dec, catalog, epoch_files, ref_epoch, phase_centre, match_threshold):
+    """
+    Chance matches: each epoch matched again against the reference list shifted off its sources.
+
+    The reference positions are shifted by FALSE_SHIFT_BMAJ times the epoch's BMAJ in FALSE_DIRECTIONS directions,
+    far enough that no source matches itself while the local source density is kept. Every epoch source within
+    match_threshold of a shifted reference (as match_epochs measures it) is a chance match; their mean over the
+    directions, binned by the source's SNR (SELECTION_SNR_EDGES), is the number of the real matches expected to be
+    false. Shifted references near the field's edge see fewer sources, so the rate is slightly low there. The
+    reference epoch, matched to itself, is left out.
+
+    Parameters
+    ----------
+    ref_ra, ref_dec : ndarray
+        Reference positions (deg), one per catalog row.
+    catalog : ndarray, shape (n_reference, n_epochs, n_columns)
+        The real match (match_epochs).
+
+    Returns
+    -------
+    dict
+        snr_edges, matched and expected_false per SNR bin (summed over epochs), and per epoch its file name,
+        matches and expected false matches.
+    """
+    ref_xy = tangent_plane_arcsec(ref_ra, ref_dec, phase_centre)
+    angles = 2.0 * np.pi * np.arange(FALSE_DIRECTIONS) / FALSE_DIRECTIONS
+    n_bins = len(SELECTION_SNR_EDGES) - 1
+    matched, expected = np.zeros(n_bins), np.zeros(n_bins)
+    epochs = []
+    for e, epoch_file in enumerate(epoch_files):
+        cat = load_json(epoch_file)
+        if e == ref_epoch or not cat['ra_deg']:
+            continue
+        beam = (cat['beam_bmaj_deg'][0], cat['beam_bmin_deg'][0], cat['beam_bpa_deg'][0])
+        xy = tangent_plane_arcsec(np.array(cat['ra_deg']), np.array(cat['dec_deg']), phase_centre)
+        epoch_beam = beam_frame(xy, *beam)
+        snr = np.array(cat['peak_Jy']) / np.array(cat['rms_Jy'])
+        chance = np.zeros(n_bins)
+        for angle in angles:
+            shift = FALSE_SHIFT_BMAJ * beam[0] * 3600.0 * np.array([np.sin(angle), np.cos(angle)])
+            distance, _ = cKDTree(beam_frame(ref_xy + shift, *beam)).query(epoch_beam)
+            chance += snr_counts(snr[distance < match_threshold])[:-1]
+        chance /= FALSE_DIRECTIONS
+        real = np.array(snr_counts(catalog[:, e, SNR][np.isfinite(catalog[:, e, SNR])])[:-1], float)
+        matched += real
+        expected += chance
+        epochs.append({'file': epoch_file.name, 'matched': int(real.sum()), 'expected_false': float(chance.sum())})
+    return {'snr_edges': [float(edge) for edge in SELECTION_SNR_EDGES], 'matched': matched.tolist(),
+            'expected_false': expected.tolist(), 'epochs': epochs}
+
+
+def log_false_matches(rates):
+    """Log false_match_rate's result: by detection SNR, then the epochs' spread."""
+    msg(f"Chance matches (reference shifted {FALSE_SHIFT_BMAJ:g} BMAJ, {FALSE_DIRECTIONS} directions), by "
+        f"detection SNR:")
+    labels = snr_labels()
+    matched, expected = np.array(rates['matched']), np.array(rates['expected_false'])
+    with np.errstate(all='ignore'):
+        rows = [('Matched', [f"{m:.0f}" for m in np.append(matched, matched.sum())]),
+                ('Expected false', [f"{x:.1f}" for x in np.append(expected, expected.sum())]),
+                ('False fraction', [f"{100 * f:.2f}%" if np.isfinite(f) else '.'
+                                    for f in np.append(expected / matched, expected.sum() / matched.sum())])]
+    msg(f"  {'':<16}" + "".join(f"{label:>10}" for label in labels))
+    for label, values in rows:
+        msg(f"  {label:<16}" + "".join(f"{v:>10}" for v in values))
+    fraction = np.array([e['expected_false'] / max(e['matched'], 1) for e in rates['epochs']])
+    if fraction.size:
+        worst = rates['epochs'][int(np.argmax(fraction))]['file']
+        msg(f"  Per epoch: median {100 * np.median(fraction):.2f}%, largest {100 * fraction.max():.2f}% ({worst})")
 
 
 def refine_positions(reference, catalog, phase_centre, match_threshold, min_matches):
@@ -413,15 +525,22 @@ def snr_counts(snr, edges=SELECTION_SNR_EDGES):
     return list(np.histogram(snr, bins=edges)[0]) + [snr.size]
 
 
+def snr_labels(edges=SELECTION_SNR_EDGES):
+    """Column labels of the SNR bins (snr_counts), then 'all'."""
+    labels = [f"<{edges[1]:g}"] + [f"{lo:g}-{hi:g}" for lo, hi in zip(edges[1:-2], edges[2:-1])]
+    return labels + [f">{edges[-2]:g}", 'all']
+
+
 def size_clip(metric, use, n_sigma, iterations=10):
     """
     One-sided, relative clip of the sources' size metric (log of the median size chi2 over epochs).
 
-    The size test is against each epoch's effective beam, so a point source's chi2 follows roughly chi2_3 at any
-    SNR while a resolved one's grows with SNR. Sources are compared with the population rather than with a fixed
-    cut: the median and robust scatter (1.4826 MAD) of the metric are taken over the sources not yet clipped,
-    those above median + n_sigma scatter are clipped, and this repeats until nothing changes. Nothing is clipped
-    on the low side.
+    The size test is against each epoch's header or effective beam (FINDER.beam_shape), so a point source's chi2
+    follows roughly chi2_3 at any SNR while a resolved one's grows with SNR. Against the header beam a slightly
+    broadened beam raises every bright source's chi2 too, which the relative clip absorbs. Sources are compared
+    with the population rather than with a fixed cut: the median and robust scatter (1.4826 MAD) of the metric are
+    taken over the sources not yet clipped, those above median + n_sigma scatter are clipped, and this repeats
+    until nothing changes. Nothing is clipped on the low side.
 
     Parameters
     ----------
@@ -451,7 +570,7 @@ def size_clip(metric, use, n_sigma, iterations=10):
     return passed, centre, spread
 
 
-def select_sources(catalog, thresholds, tolerance, radius):
+def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
     """
     Keep sources detected in enough epochs that are point-like, mostly single Gaussians and not variable.
 
@@ -464,7 +583,8 @@ def select_sources(catalog, thresholds, tolerance, radius):
     flux_threshold and |axis / beam axis - 1| < size_threshold on both axes;
     testing medians, not single epochs, keeps every detection of a point
     source however noisy. With the AstKAT finder's catalogues, which carry
-    its size test, that test replaces these: see size_clip. At least single_fraction of its detections must
+    its size test (against the beam FINDER.beam_shape names, as filtering.py
+    passes it), that test replaces these: see size_clip. At least single_fraction of its detections must
     have PyBDSF S_Code S (one Gaussian alone in its island); a source mostly
     C or M is blended or structured, which can displace even its S epochs.
     Its variability significance must lie below variability_threshold;
@@ -487,6 +607,10 @@ def select_sources(catalog, thresholds, tolerance, radius):
         The measured peak noise (see peak_noise_factor).
     keep : ndarray of bool, shape (n_sources,)
         Which input rows were kept.
+    variable : ndarray of bool, shape (n_sources,)
+        The rows that passed every test but variability: clearly detected, compact, single variable sources.
+    significance : ndarray, shape (n_sources,)
+        Variability significance (sigma), NaN where not tested.
     """
     n_sources, n_epochs, _ = catalog.shape
     with np.errstate(all='ignore'):
@@ -524,16 +648,17 @@ def select_sources(catalog, thresholds, tolerance, radius):
 
     size = catalog[:, :, column_index('size_chi2')]
     if np.isfinite(size).any():
-        # AstKAT finder: each source's median size test over its epochs, against each epoch's effective beam,
+        # AstKAT finder: each source's median size test over its epochs, against each epoch's beam_shape beam,
         # clipped on the high side only, relative to the population (size_clip)
         n_sigma = float(thresholds.get('size_clip_sigma', 3.0))
         with np.errstate(all='ignore'):
             metric = np.log(np.maximum(bn.nanmedian(size, axis=1), SIZE_CHI2_FLOOR))
         compact, centre, spread = size_clip(metric, keep & np.isfinite(metric), n_sigma)
         removed = remove(f"Compact (size chi2 clip, {n_sigma:g} sigma)", compact)
-        notes.append(f"Size clip: median size chi2 of the sources {np.exp(centre):.2f}, robust scatter of its log "
-                     f"{spread:.2f}, sources above {np.exp(centre + n_sigma * spread):.1f} removed; neighbour "
-                     f"< {NEIGHBOUR_BEAMS:g} beams: {int((removed & neighbour).sum())}")
+        notes.append(f"Size clip against the {beam_shape} beam: median size chi2 of the sources "
+                     f"{np.exp(centre):.2f}, robust scatter of its log {spread:.2f}, sources above "
+                     f"{np.exp(centre + n_sigma * spread):.1f} removed; neighbour < {NEIGHBOUR_BEAMS:g} beams: "
+                     f"{int((removed & neighbour).sum())}")
     else:
         flux_threshold, size_threshold = float(thresholds['flux_threshold']), float(thresholds['size_threshold'])
         with np.errstate(all='ignore'):
@@ -571,7 +696,7 @@ def select_sources(catalog, thresholds, tolerance, radius):
         clipped += n
     threshold = float(thresholds['variability_threshold'])
     untested = int((keep & np.isnan(significance)).sum())
-    remove(f"Variability (< {threshold:g} sigma)", ~(significance >= threshold))
+    variable = remove(f"Variability (< {threshold:g} sigma)", ~(significance >= threshold))
     if untested:
         notes.append(f"Variability: {untested} sources kept untested")
     if clipped:
@@ -579,16 +704,14 @@ def select_sources(catalog, thresholds, tolerance, radius):
                      f"source's median flux set aside as failed fits")
     rows.append(('Kept', snr_counts(median_snr[keep])))
 
-    labels = [f"<{SELECTION_SNR_EDGES[1]:g}"] + [f"{lo:g}-{hi:g}" for lo, hi in
-                                                zip(SELECTION_SNR_EDGES[1:-2], SELECTION_SNR_EDGES[2:-1])]
-    labels += [f">{SELECTION_SNR_EDGES[-2]:g}", 'all']
+    labels = snr_labels()
     msg("Source selection by median detected SNR:")
     msg(f"  {'':<34}" + "".join(f"{label:>10}" for label in labels))
     for label, counts in rows:
         msg(f"  {label:<34}" + "".join(f"{c:>10}" if c else f"{'.':>10}" for c in counts))
     for note in notes:
         msg(f"  {note}")
-    return catalog[keep], k, keep
+    return catalog[keep], k, keep, variable, significance
 
 
 def drop_sparse_epochs(catalog, config):
@@ -613,6 +736,42 @@ def drop_sparse_epochs(catalog, config):
                                           positions_to_remove=positions, reason=reason)
     msg(f"Epoch filter (< {minimum} sources): removed epochs {positions}, {int((~sparse).sum())} kept")
     return catalog[:, ~sparse, :]
+
+
+def epoch_date(epoch_file, project_name):
+    """DATE-OBS of an epoch from its filtered catalogue's name, filtered_catalog_{DATE-OBS}_{project}.json."""
+    return epoch_file.stem[len('filtered_catalog_'):-len(f'_{project_name}')]
+
+
+def write_variable_sources(catalog, variable, significance, ref_pos, epoch_files, project_name):
+    """
+    Write the variable sources (select_sources) and their light curves as CSV.
+
+    catalog and epoch_files are the full match, before sources or epochs were removed, so every epoch keeps its
+    place; ref_pos (n_sources, 2) are the reference positions (deg) the match used.
+    """
+    rows = np.flatnonzero(variable)
+    sources_file = RESULTS_DIR / f"variable_sources_{project_name}.csv"
+    curves_file = RESULTS_DIR / f"variable_lightcurves_{project_name}.csv"
+    dates = [epoch_date(f, project_name) for f in epoch_files]
+    with open(sources_file, 'w', newline='') as f_sources, open(curves_file, 'w', newline='') as f_curves:
+        sources, curves = csv.writer(f_sources), csv.writer(f_curves)
+        sources.writerow(['source', 'ra_deg', 'dec_deg', 'n_detections', 'median_peak_Jy', 'median_snr',
+                          'significance_sigma'])
+        curves.writerow(['source', 'epoch', 'date_obs', 'freq_Hz', 'peak_Jy', 'rms_Jy', 's_code'])
+        for source, row in enumerate(rows):
+            detected = np.isfinite(catalog[row, :, FLUX])
+            sources.writerow([source, f"{ref_pos[row, 0]:.7f}", f"{ref_pos[row, 1]:.7f}", int(detected.sum()),
+                              f"{np.median(catalog[row, detected, FLUX]):.6e}",
+                              f"{np.median(catalog[row, detected, SNR]):.2f}", f"{significance[row]:.2f}"])
+            for e, date in enumerate(dates):
+                values = catalog[row, e]
+                code = values[column_index('s_code')]
+                curves.writerow([source, e, date, f"{values[column_index('freq_Hz')]:.6e}",
+                                 f"{values[FLUX]:.6e}", f"{values[RMS]:.6e}",
+                                 S_CODES[int(code)] if np.isfinite(code) and int(code) < len(S_CODES) else 'nan'])
+    msg(f"Variable sources (compact, single, failed only variability): {len(rows)}, saved {sources_file} and "
+        f"{curves_file}")
 
 
 # ============================================================================
@@ -641,15 +800,31 @@ def main():
     else:
         catalog = match_epochs(reference, epoch_files, ref_epoch, phase_centre, match_threshold)
         ref_pos = original = np.column_stack([reference['ra_deg'], reference['dec_deg']])
+    beam_summary(epoch_files)
+
+    # Chance matches, from the reference list shifted off its sources; a diagnostic only.
+    project_name = config['BOOKKEEPING']['project_name']
+    rates = false_match_rate(ref_pos[:, 0], ref_pos[:, 1], catalog, epoch_files, ref_epoch, phase_centre,
+                             match_threshold)
+    log_false_matches(rates)
+    rates_file = RESULTS_DIR / f"false_matches_{project_name}.json"
+    with open(rates_file, 'w') as f:
+        json.dump(rates, f, indent=4)
+    msg(f"Saved {rates_file}")
+
     # Keep sources detected often enough and with steady flux, as variable sources make poor references.
-    catalog, k, keep = select_sources(catalog, config['THRESHOLDS'], float(config['MCMC']['frequency_match_tolerance']),
-                                float(config['MCMC']['max_phase_offset_deg']))
+    matched = catalog
+    catalog, k, keep, variable, significance = select_sources(
+        catalog, config['THRESHOLDS'], float(config['MCMC']['frequency_match_tolerance']),
+        float(config['MCMC']['max_phase_offset_deg']), (config.get('FINDER') or {}).get('beam_shape', 'header'))
+
+    write_variable_sources(matched, variable, significance, ref_pos, epoch_files, project_name)
 
     # Epochs with too few sources cannot constrain their own translation in the fit.
     catalog = drop_sparse_epochs(catalog, config)
 
     # The measured peak noise k is where fit.py starts its own.
-    out_file = RESULTS_DIR / f"matched_catalog_{config['BOOKKEEPING']['project_name']}.npz"
+    out_file = RESULTS_DIR / f"matched_catalog_{project_name}.npz"
     np.savez(out_file, data=catalog, columns=list(CATALOG_COLUMNS), shape=catalog.shape, peak_noise=k,
              reference_ra_deg=ref_pos[keep, 0], reference_dec_deg=ref_pos[keep, 1],
              original_ra_deg=original[keep, 0], original_dec_deg=original[keep, 1],

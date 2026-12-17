@@ -68,6 +68,8 @@ DEFAULTS = {
                                  # ... fix_to_beam); a free fit over the same pixels still gives the shape, chi2_size
                                  # ... and the total flux. 5% less scatter between epochs below SNR 30 on real images
                                  # ... (diagnose_real.py, box region, WLS)
+    'beam_shape': 'header',      # 'header' or 'effective': the shape fix_to_beam holds and the size test's
+                                 # ... reference (Chi2_size); matching's size clip follows it (both tests written)
     'fit_region': 'island',      # 'island': only the component's island, as PyBDSF; 'box': the whole window, other
                                  # ... islands' pixels at zero weight. Island scattered 20% less at SNR 5-10 and 10%
                                  # ... less at 10-30 in simulation (100 images, WLS); the same above
@@ -83,7 +85,8 @@ DEFAULTS = {
 
 # The effective beam: the median free-fit shape of single components at or above EFFECTIVE_SNR, at least
 # EFFECTIVE_MIN of them (else the header beam). Real images render point sources 1-2% wider than the header beam
-# (diagnose_real.py), which a size test against the header beam would read as resolved at high SNR.
+# (diagnose_real.py), which a size test against the header beam would read as resolved at high SNR. FINDER
+# beam_shape 'effective' holds positions' fits at this shape and tests sizes against it.
 EFFECTIVE_SNR = 10.0
 EFFECTIVE_MIN = 5
 
@@ -401,18 +404,19 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     -------
     dict of ndarray, one entry per component, brightest first
         x, y, sx, sy                 position and its sandwich error, pixels (0-based); from the fit with the
-                                     shape fixed to the beam when fix_to_beam
+                                     shape fixed to the beam (beam_shape) when fix_to_beam
         peak, rms, snr               fitted peak, local rms at the component's pixel, their ratio
         total                        integrated flux density of the free fit, peak x (fitted area / beam area)
         fwhm_major, fwhm_minor, pa   shape of the free fit, pixels and degrees East of North
-        chi2_size                    the free fit's shape against the effective beam (3 degrees of freedom;
-                                     EFFECTIVE_SNR), not cut on here
-        chi2_size_header             the same against the header beam
+        chi2_size_header             the free fit's shape against the header beam (3 degrees of freedom),
+                                     not cut on here
+        chi2_size_effective          the same against the effective beam (EFFECTIVE_SNR)
+        chi2_size                    whichever of the two beam_shape picks
         chi2_fit                     weighted chi2 per weighted window pixel
         island, n_components         island label and its number of components
         status                       'single', 'blend' (fitted jointly in its island) or 'flagged' (not fitted;
                                      x, y at its brightest pixel, peak and snr there, the rest NaN)
-    and effective_beam, the (2, 2) pixel covariance the size test used. With return_maps, also a dict of snr
+    and effective_beam, the effective beam's (2, 2) pixel covariance. With return_maps, also a dict of snr
     (float32) and labels (int, 0 outside islands), the maps the components came from.
     """
     options = {**DEFAULTS, **(options or {})}
@@ -444,40 +448,45 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     columns = ('x', 'y', 'sx', 'sy', 'peak', 'fwhm_major', 'fwhm_minor', 'pa', 'chi2_size', 'chi2_fit', 'c_obs',
                'cov_precision')
 
-    def fit_all(fix_shape):
-        # 4. Fits: every single in one batch, then each island of several jointly
+    def fit_all(fix_shape, shape=None):
+        # 4. Fits: every single in one batch, then each island of several jointly; shape (bmaj, bmin, pa) starts
+        # every Gaussian (the header beam when None)
         out = {key: np.full((len(px),) + {'c_obs': (2, 2), 'cov_precision': (3, 3)}.get(key, ()), np.nan)
                for key in columns}
         single = np.flatnonzero(status == 'single')
         if len(single):
-            fitted = fit_at(image, sigma, weighting, (px[single], py[single]), fix_shape=fix_shape, labels=labels,
-                            own=island[single], **fitting)
+            fitted = fit_at(image, sigma, weighting, (px[single], py[single]), shape=shape, fix_shape=fix_shape,
+                            labels=labels, own=island[single], **fitting)
             for key in columns:
                 out[key][single] = fitted[key]
         for isl in np.unique(island[status == 'blend']):
             members = np.flatnonzero(island == isl)
-            fitted = fit_group(image, sigma, weighting, (px[members], py[members]), fix_shape=fix_shape,
-                               labels=labels, own=isl, **fitting)[0]
+            fitted = fit_group(image, sigma, weighting, (px[members], py[members]), shape=shape,
+                               fix_shape=fix_shape, labels=labels, own=isl, **fitting)[0]
             for key in columns:
                 out[key][members] = fitted[key]
         return out
 
     # The shape, its size test and the total flux density always come from a free fit. With fix_to_beam, position,
-    # its error and the peak come from a second fit over the same pixels with the shape held at the beam.
+    # its error and the peak come from a second fit over the same pixels with the shape held at the beam_shape beam.
+    if options['beam_shape'] not in ('header', 'effective'):
+        raise ValueError(f"FINDER.beam_shape must be 'header' or 'effective', not {options['beam_shape']!r}")
     out = fit_all(fix_shape=False)
     out['total'] = out['peak'] * out['fwhm_major'] * out['fwhm_minor'] / (beam[0] * beam[1])
 
-    # The size test against the effective beam, the shape the image gives its bright single components
+    # The effective beam, the shape the image gives its bright single components, and the size test against it
     bright = (status == 'single') & (out['peak'] / sigma[py, px] >= EFFECTIVE_SNR) & np.isfinite(out['fwhm_major'])
     effective = np.median(out['c_obs'][bright], axis=0) if bright.sum() >= EFFECTIVE_MIN else beam_cov
     fitted = np.isfinite(out['fwhm_major'])
     out['chi2_size_header'] = out.pop('chi2_size')
-    out['chi2_size'] = np.full(len(px), np.nan)
-    out['chi2_size'][fitted] = size_chi2(out['c_obs'][fitted], out['cov_precision'][fitted], effective,
-                                         options['size_floor'])
+    out['chi2_size_effective'] = np.full(len(px), np.nan)
+    out['chi2_size_effective'][fitted] = size_chi2(out['c_obs'][fitted], out['cov_precision'][fitted], effective,
+                                                   options['size_floor'])
+    out['chi2_size'] = out[f"chi2_size_{options['beam_shape']}"].copy()
     del out['c_obs'], out['cov_precision']
     if options['fix_to_beam']:
-        fixed = fit_all(fix_shape=True)
+        held = None if options['beam_shape'] == 'header' else tuple(float(v[0]) for v in shape_of(effective[None]))
+        fixed = fit_all(fix_shape=True, shape=held)
         for key in ('x', 'y', 'sx', 'sy', 'peak', 'chi2_fit'):
             out[key] = fixed[key]
 
@@ -522,15 +531,16 @@ def read_image(path):
     return image, beam, pixel_scale, frequency_hz, wcs
 
 
-def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz):
+def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz, beam_shape='header'):
     """
     The fitted components of a find_sources catalogue as a FITS source list with PyBDSF's column names.
 
     Flagged components (extended islands, not fitted) are left out. Sizes are fitted, not deconvolved, and
     Total_flux is the free fit's integral (find_sources' total). S_Code is S for a component alone in
     its island and C for one of several fitted jointly. Positional errors assume the pixel axes run along right
-    ascension and declination. The finder's own quantities follow PyBDSF's columns, among them Chi2_size
-    against the effective beam, which the header holds as EFF_BMAJ, EFF_BMIN (deg) and EFF_BPA.
+    ascension and declination. The finder's own quantities follow PyBDSF's columns, among them the size tests
+    Chi2_size_header and Chi2_size_effective (Chi2_size is beam_shape's, written as BEAMSHP); the header holds the
+    effective beam as EFF_BMAJ, EFF_BMIN (deg) and EFF_BPA.
 
     Parameters
     ----------
@@ -540,6 +550,8 @@ def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz):
     wcs : astropy WCS
     pixel_scale, frequency_hz : float
         Arcsec per pixel, and the frequency written as FREQ0 (filtering.py reads it).
+    beam_shape : str
+        The FINDER option the catalogue was made with, written as BEAMSHP.
 
     Returns
     -------
@@ -559,10 +571,11 @@ def write_catalogue(catalogue, path, wcs, pixel_scale, frequency_hz):
         'S_Code': np.where(c['status'] == 'single', 'S', 'C'),
         'Xposn': c['x'], 'Yposn': c['y'], 'E_Xposn': c['sx'], 'E_Yposn': c['sy'],
         'SNR': c['snr'], 'Chi2_size': c['chi2_size'], 'Chi2_size_header': c['chi2_size_header'],
-        'Chi2_fit': c['chi2_fit'],
+        'Chi2_size_effective': c['chi2_size_effective'], 'Chi2_fit': c['chi2_fit'],
     })
     eff_major, eff_minor, eff_pa = shape_of(catalogue['effective_beam'][None])
-    table.meta.update({'FREQ0': frequency_hz, 'FINDER': 'AstKAT', 'EFF_BMAJ': float(eff_major[0]) * degrees,
+    table.meta.update({'FREQ0': frequency_hz, 'FINDER': 'AstKAT', 'BEAMSHP': beam_shape,
+                       'EFF_BMAJ': float(eff_major[0]) * degrees,
                        'EFF_BMIN': float(eff_minor[0]) * degrees, 'EFF_BPA': float(eff_pa[0])})
     table.write(path, overwrite=True)
     return len(table)
@@ -587,12 +600,13 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
         and the circle drawn; None draws the full field only.
     """
     start = time.perf_counter()
-    figures = {**DEFAULTS, **(options or {})}['field_figures']
+    settings = {**DEFAULTS, **(options or {})}
+    figures = settings['field_figures']
     image, beam, pixel_scale, frequency_hz, wcs = read_image(image_path)
     found = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms, return_maps=figures)
     catalogue, maps = found if figures else (found, None)
     del image
-    n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz)
+    n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz, settings['beam_shape'])
     if figures:
         try:
             from .plot import finder_field_figure
