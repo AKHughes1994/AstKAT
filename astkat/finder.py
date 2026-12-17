@@ -62,7 +62,7 @@ DEFAULTS = {
     'fit': 'wls',                # 'wls' or 'gls' (see gaussfit.py)
     'gls_floor': 1e-4,           # GLS: eigenvalue floor of R, as a fraction of its largest
     'thresh_isl': 3.0,           # island boundary, in rms
-    'box_beams': 300.0,          # beams per rms box; the rms scatters by about 1 / (2 sqrt(box_beams))
+    'box_beams': 900.0,          # beams per rms box; the rms scatters by about 1 / (2 sqrt(box_beams))
     'fit_half_width': 1.0,       # fit window half-side, in BMAJ
     'fix_to_beam': True,         # positions and peaks from a fit with the shape held at the beam (as PyBDSF's
                                  # ... fix_to_beam); a free fit over the same pixels still gives the shape, chi2_size
