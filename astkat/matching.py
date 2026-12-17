@@ -831,6 +831,18 @@ def main():
              description="AstKAT matched source catalogue (n_sources, n_epochs, n_columns); "
                          "snr is each detection's peak flux over its rms; peak_noise the measured k")
     msg(f"Saved {out_file}: {catalog.shape[0]} sources x {catalog.shape[1]} epochs, peak noise k = {k:.3f}")
+    log_snr_range(catalog)
+
+
+def log_snr_range(catalog):
+    """Log the curated catalogue's SNR range: of each source's median over its detections, and of all detections."""
+    snr = catalog[:, :, SNR]
+    detected = np.isfinite(snr)
+    if not detected.any():
+        return
+    median = np.array([np.median(row[np.isfinite(row)]) for row in snr[detected.any(axis=1)]])
+    msg(f"Curated catalogue SNR: source medians {median.min():.1f} to {median.max():.1f}, "
+        f"single detections {snr[detected].min():.1f} to {snr[detected].max():.1f}")
 
 
 if __name__ == "__main__":

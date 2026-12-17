@@ -79,6 +79,7 @@ DEFAULTS = {
     'saddle_separate': 3.0,      # a component this many rms above the saddle to a brighter one is separate; below,
                                  # ... two Gaussians against one (BIC) decide
     'size_floor': 0.01,          # chi2_size: fractional systematic on each beam axis width
+    'save_rms': False,           # extraction: write the rms map beside the catalogue as {catalogue}_rms.fits
     'field_figures': True,       # extraction: per image, its SNR map and islands painted by outcome, the full field
                                  # ... and a zoom on the joint fit's region (plots/extraction/)
 }
@@ -398,7 +399,7 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     rms : float or None
         A fixed rms instead of the measured map (simulated images of known noise).
     return_maps : bool
-        Also return the SNR map and the island labels, for plot.finder_field_figure.
+        Also return the SNR map, the island labels and the rms map, for plot.finder_field_figure and save_rms.
 
     Returns
     -------
@@ -417,7 +418,7 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
         status                       'single', 'blend' (fitted jointly in its island) or 'flagged' (not fitted;
                                      x, y at its brightest pixel, peak and snr there, the rest NaN)
     and effective_beam, the effective beam's (2, 2) pixel covariance. With return_maps, also a dict of snr
-    (float32) and labels (int, 0 outside islands), the maps the components came from.
+    (float32), labels (int, 0 outside islands) and rms (float32, image units), the maps the components came from.
     """
     options = {**DEFAULTS, **(options or {})}
     beam_cov = beam_covariance(*beam)
@@ -496,7 +497,8 @@ def find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options=
     out['rms'] = sigma[py, px].astype(float)
     out['snr'] = out['peak'] / out['rms']
     catalogue = {**out, 'island': island, 'n_components': n_components, 'status': status, 'effective_beam': effective}
-    return (catalogue, {'snr': snr, 'labels': labels}) if return_maps else catalogue
+    maps = {'snr': snr, 'labels': labels, 'rms': np.broadcast_to(np.float32(sigma), snr.shape)}
+    return (catalogue, maps) if return_maps else catalogue
 
 
 # ============================================================================
@@ -603,10 +605,21 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
     settings = {**DEFAULTS, **(options or {})}
     figures = settings['field_figures']
     image, beam, pixel_scale, frequency_hz, wcs = read_image(image_path)
-    found = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms, return_maps=figures)
-    catalogue, maps = found if figures else (found, None)
+    found = find_sources(image, beam, pixel_scale, frequency_hz, snr_threshold, options, rms,
+                         return_maps=figures or settings['save_rms'])
+    catalogue, maps = found if isinstance(found, tuple) else (found, None)
     del image
     n = write_catalogue(catalogue, output_file, wcs, pixel_scale, frequency_hz, settings['beam_shape'])
+    if settings['save_rms']:
+        # The rms map on the image's celestial grid, with its beam and units
+        header = wcs.to_header()
+        with fits.open(image_path) as hdul:
+            for key in ('BMAJ', 'BMIN', 'BPA', 'BUNIT', 'DATE-OBS'):
+                if key in hdul[0].header:
+                    header[key] = hdul[0].header[key]
+        rms_file = Path(output_file).with_name(Path(output_file).stem + '_rms.fits')
+        fits.writeto(rms_file, np.ascontiguousarray(maps['rms'], dtype=np.float32), header, overwrite=True)
+        log(f"rms map: {rms_file}")
     if figures:
         try:
             from .plot import finder_field_figure
