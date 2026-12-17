@@ -197,6 +197,17 @@ def gaussians(p, dx, dy):
     return m.sum(axis=1), jac.transpose(0, 2, 1, 3).reshape(len(p), len(dx), -1)
 
 
+def solve(lhs, rhs):
+    """
+    Batched lhs x = rhs. A problem whose lhs is singular (a parameter with no effect on its window, as the
+    position of a Gaussian whose peak has reached zero) takes the least-squares step instead of stopping the batch.
+    """
+    try:
+        return np.linalg.solve(lhs, rhs[:, :, None])[:, :, 0]
+    except np.linalg.LinAlgError:
+        return (np.linalg.pinv(lhs) @ rhs[:, :, None])[:, :, 0]
+
+
 def fit(data, noise, start, whiten, correlation, dx, dy, free=None):
     """
     Batched Levenberg-Marquardt fit of N windows, each a sum of k Gaussians, with sandwich errors.
@@ -253,7 +264,7 @@ def fit(data, noise, start, whiten, correlation, dx, dy, free=None):
         jtr = np.einsum('Nmq,Nm->Nq', j[idx], r[idx])
         lhs = jtj + damping[idx, None, None] * np.einsum('Nqq->Nq', jtj)[:, :, None] * np.eye(varied.sum())
         step = np.zeros((len(idx), 6 * k))
-        step[:, varied] = np.linalg.solve(lhs, jtr[:, :, None])[:, :, 0]
+        step[:, varied] = solve(lhs, jtr)
         trial = p[idx] + step.reshape(-1, k, 6)
         ok = valid(trial)
         better, gain = np.zeros(len(idx), dtype=bool), np.zeros(len(idx))

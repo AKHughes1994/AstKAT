@@ -472,9 +472,19 @@ def extract_sources_from_images():
     jobs = [(image, False) for image in epoch_images] + ([(deep_image, True)] if deep_image else [])
     results = run_extractions(jobs, config, overwrite, load_system_resources())
     n_ok = sum(results.values())
+    failed = [image for image in results if not results[image]]
+    if failed and not settings['drop_failed']:
+        # A failure is a fault to fix, not an epoch to lose quietly: nothing is dropped, and the run stops here
+        msg("")
+        msg(f"{len(failed)} image(s) failed (the reason is logged at each); the others' catalogues are kept, so a "
+            f"re-run extracts only these:")
+        for image in failed:
+            msg(f"  {Path(image).name}")
+        sys.exit("Source extraction failed for some images; fix them, or set EXTRACTION.drop_failed: true to drop "
+                 "those epochs from the project")
     for image in epoch_images:
         if not results[image]:
-            # A failed epoch is dropped from the bookkeeping so the epoch lists stay aligned.
+            # EXTRACTION.drop_failed: the epoch is dropped from the bookkeeping so the epoch lists stay aligned
             remove_failed_epoch(image)
 
     title("AstKAT extraction complete")

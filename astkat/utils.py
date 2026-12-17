@@ -53,7 +53,8 @@ EXTRACTION_METHODS = ('pybdsf', 'astkat')
 
 def extraction_settings(config):
     """
-    The settings shared by both source finders: method ('pybdsf' or 'astkat'), snr_threshold, overwrite, parallel.
+    The settings shared by both source finders: method ('pybdsf' or 'astkat'), snr_threshold, overwrite, parallel
+    and drop_failed.
 
     Read from the EXTRACTION section of astkat.yaml; the method defaults to AstKAT's finder. Projects made
     before the section existed keep the last three in PYBDSF and ran PyBDSF, so they fall back to those and to
@@ -66,7 +67,8 @@ def extraction_settings(config):
                 'snr_threshold': float(section.get('snr_threshold',
                                                    legacy.get('snr_threshold', PYBDSF_SNR_THRESHOLD))),
                 'overwrite': section.get('overwrite', legacy.get('overwrite', False)),
-                'parallel': section.get('parallel', legacy.get('parallel', True))}
+                'parallel': section.get('parallel', legacy.get('parallel', True)),
+                'drop_failed': section.get('drop_failed', False)}
     if settings['method'] not in EXTRACTION_METHODS:
         raise ValueError(f"EXTRACTION.method must be one of {EXTRACTION_METHODS}, got {settings['method']!r}")
     return settings
@@ -173,7 +175,7 @@ def msg(txt):
     txt : str
         Message text.
     """
-    line = time.strftime(' %Y-%m-%d %H:%M:%S | ') + txt
+    line = time.strftime('%Y-%m-%d %H:%M:%S | ') + txt
     print(line, flush=True)
 
     # A failed log write never interrupts the run.

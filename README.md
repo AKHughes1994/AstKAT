@@ -145,6 +145,7 @@ Give a row its own systematic position error, such as the scatter from a confusi
 **Source finding** (`extract`)
 - `EXTRACTION.method`: `astkat`, AstKAT's own finder (default), or `pybdsf`. Their settings are in `FINDER` and `PYBDSF`. Projects made before `EXTRACTION` existed keep PyBDSF.
 - `EXTRACTION.snr_threshold`: the detection threshold, in sigma, for either finder.
+- `EXTRACTION.drop_failed`: false (default) stops `extract` after the other images if the finder fails on any, listing them; true drops their epochs from the project instead.
 - `FINDER.fit`: `wls` (default) weights pixels independently, as PyBDSF; `gls` uses the measured noise correlation, but on real images its positions follow CLEAN's model and scatter more. Errors account for the correlated noise either way.
 
 **Matching** (`match`)

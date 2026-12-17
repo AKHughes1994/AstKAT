@@ -146,6 +146,7 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
             'snr_threshold': PYBDSF_SNR_THRESHOLD,  # detection threshold, in sigma; below MCMC.flux_censor_snr
             'overwrite': False,                     # re-run the finder when a catalogue already exists
             'parallel': True,                       # images in parallel as memory allows; false runs one at a time
+            'drop_failed': False,                   # an image the finder fails on stops the run; true drops its epoch
         },
         'PYBDSF': {                                 # method pybdsf
             'thresh_isl': 3.0,                      # island boundary threshold, in sigma
