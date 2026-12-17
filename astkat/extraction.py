@@ -428,11 +428,17 @@ def run_extractions(jobs, config, overwrite, resources):
     os.environ['OMP_NUM_THREADS'] = '1'   # inherited by spawned workers before they import numpy
     peak = run(jobs[:1], 1, cores)
     if len(jobs) > 1:
-        n_workers = max(1, min(cores, int(resources['usable_memory_gb'] / (MEMORY_HEADROOM * peak)), len(jobs) - 1))
+        by_memory = int(resources['usable_memory_gb'] / (MEMORY_HEADROOM * peak))
+        n_workers = max(1, min(cores, by_memory, len(jobs) - 1))
+        threads = max(1, cores // n_workers)
         msg("")
-        msg(f"Remaining {len(jobs) - 1} images on {n_workers} process(es), {max(1, cores // n_workers)} core(s) each "
-            f"for fitting: {resources['usable_memory_gb']:.1f} GB usable, {peak:.2f} GB per image")
-        run(jobs[1:], n_workers, max(1, cores // n_workers))
+        msg(f"Parallel extraction of the remaining {len(jobs) - 1} images")
+        msg(f"  memory   {resources['usable_memory_gb']:.1f} GB usable / ({MEMORY_HEADROOM:g} x {peak:.2f} GB peak per "
+            f"image) = {by_memory} at once")
+        msg(f"  cores    {cores}; images left {len(jobs) - 1}")
+        msg(f"  so       {n_workers} process(es) = min of the three, each fitting on {cores} // {n_workers} = "
+            f"{threads} core(s)")
+        run(jobs[1:], n_workers, threads)
     return results
 
 
