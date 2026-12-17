@@ -120,6 +120,12 @@ def convert_catalog(cat_file, beam, snr_threshold=None, beam_shape='header'):
         json.dump(output, f, indent=4)
     msg(f"  {len(mask)} sources: {out_file}" if snr_threshold is None
         else f"  {n_kept} of {len(mask)} sources with SNR >= {snr_threshold:g}: {out_file}")
+    # The brightest kept source, a quick check on the image's dynamic range and calibration
+    snr = np.asarray(output['peak_Jy']) / np.asarray(output['rms_Jy'])
+    if snr.size:
+        top = int(np.nanargmax(snr))
+        msg(f"  Max SNR {snr[top]:.0f}: peak {1e3 * output['peak_Jy'][top]:.3g} mJy/beam at RA "
+            f"{output['ra_deg'][top]:.5f}, Dec {output['dec_deg'][top]:.5f} deg")
 
 
 def main():
