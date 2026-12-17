@@ -12,6 +12,7 @@ Used by
     target.py     target_figure
     simulate.py   simulation_noise_figure, reference_noise_epoch_figure, reference_noise_summary_figure
     finder.py     finder_field_figure
+    matching.py   variable_lightcurve_figure
 """
 
 from pathlib import Path
@@ -1784,3 +1785,62 @@ def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle
         paths.append(draw((max(int(cx - r), 0), min(int(np.ceil(cx + r)), nx), max(int(cy - r), 0),
                            min(int(np.ceil(cy + r)), ny)), ZOOM_PIXELS, stem + '_zoom'))
     return paths
+
+
+# ============================================================================
+# MATCHING
+# ============================================================================
+
+def variable_lightcurve_figure(name, ra_deg, dec_deg, dates, peak_Jy, error_Jy, systematic_Jy, significance,
+                               set_aside=None):
+    """
+    One variable source's light curve, written to plots/variables/{name}.png.
+
+    Detections are drawn with the errors the variability test used (error_Jy), the median as a line with the
+    flux-scale band (median plus or minus systematic_Jy) shaded about it; detections the test set aside as failed
+    fits are drawn open in the highlight colour, and epochs without a detection are ticked along the bottom.
+
+    Parameters
+    ----------
+    name : str
+        File stem, e.g. variable_003.
+    ra_deg, dec_deg, significance : float
+        Position and variability significance (sigma, NaN if untested), in the title.
+    dates : list of str
+        Each epoch's DATE-OBS; plotted as MJD, or as epoch number if any fails to parse.
+    peak_Jy, error_Jy : ndarray
+        Per epoch, NaN where not detected.
+    systematic_Jy : float
+        The flux-scale uncertainty, frac_flux_sys times the median.
+    set_aside : ndarray of bool or None
+        Per epoch, the detections set aside as failed fits.
+    """
+    try:
+        x, label = Time(list(dates), format='isot', scale='utc').mjd, 'Observation epoch (MJD)'
+    except ValueError:
+        x, label = np.arange(len(dates), dtype=float), 'Epoch'
+    detected = np.isfinite(peak_Jy)
+    aside = detected & (np.zeros(len(dates), bool) if set_aside is None else set_aside)
+    median = np.median(peak_Jy[detected]) * 1e3
+    set_style()
+    fig, ax = plt.subplots(figsize=(7.0, 3.5))
+    ax.axhline(median, color=MODEL_COLOUR, lw=1.0, label='Median')
+    band = systematic_Jy * 1e3
+    if band > 0:
+        ax.axhspan(median - band, median + band, color=MODEL_COLOUR, alpha=0.15, lw=0, label='Flux-scale band')
+    used = detected & ~aside
+    ax.errorbar(x[used], peak_Jy[used] * 1e3, yerr=error_Jy[used] * 1e3, fmt='o', ms=4,
+                color=DATA_COLOUR, elinewidth=1.0, capsize=0, label='Detection')
+    if aside.any():
+        ax.errorbar(x[aside], peak_Jy[aside] * 1e3, yerr=error_Jy[aside] * 1e3, fmt='o', ms=6, mfc='none',
+                    color=HIGHLIGHT_COLOUR, elinewidth=1.0, capsize=0, label='Set aside as failed fit')
+    if (~detected).any():
+        ax.plot(x[~detected], np.zeros((~detected).sum()), '|', ms=10, color=MUTED_COLOUR,
+                transform=ax.get_xaxis_transform(), label='Not detected')
+    ax.set_xlabel(label)
+    ax.set_ylabel('Peak flux density (mJy/beam)')
+    tested = f"variability {significance:.1f} sigma" if np.isfinite(significance) else "variability untested"
+    ax.set_title(f"RA {ra_deg:.5f}, Dec {dec_deg:.5f} deg; {tested}", fontsize=11)
+    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1.12), ncol=3)
+    save_figure(fig, f"variables/{name}", formats=EPOCH_FORMATS, quiet=True)
+    return PLOTS_DIR / f"variables/{name}.{EPOCH_FORMATS[0]}"

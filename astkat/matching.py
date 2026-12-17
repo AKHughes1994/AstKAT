@@ -25,8 +25,13 @@ Writes
         one row per variable source: position, detections, median peak and
         SNR, variability significance (sigma)
     results/variable_lightcurves_{project}.csv
-        one row per variable source and epoch: date, frequency, peak, rms
-        and S_Code (NaN where not detected)
+        one row per variable source and epoch: date, frequency, peak, rms,
+        S_Code (NaN where not detected) and whether the variability test
+        set the detection aside as a failed fit
+    results/set_aside_lightcurves_{project}.csv
+        the same for the other sources with detections set aside
+    plots/variables/variable_{source}.png, set_aside_{source}.png
+        their light curves, set-aside detections marked
 """
 
 import csv
@@ -45,10 +50,12 @@ try:
     from .utils import (msg, title, parse_phase_center, column_index, CATALOG_COLUMNS, S_CODES, AMBIGUOUS,
                         epoch_frequencies, frequency_bands, tangent_plane_arcsec, beam_frame,
                         remove_truth_csv_rows_by_position, remove_observation_properties_entries)
+    from .plot import variable_lightcurve_figure
 except ImportError:
     from utils import (msg, title, parse_phase_center, column_index, CATALOG_COLUMNS, S_CODES, AMBIGUOUS,
                        epoch_frequencies, frequency_bands, tangent_plane_arcsec, beam_frame,
                        remove_truth_csv_rows_by_position, remove_observation_properties_entries)
+    from plot import variable_lightcurve_figure
 
 
 CONFIG_FILE = Path('astkat_files') / 'astkat.yaml'
@@ -456,12 +463,14 @@ def variability_significance(flux, rms, band, k, frac_flux_sys, min_epochs_per_b
     -------
     significance : float
         In sigma, or NaN if no band had enough epochs.
-    n_clipped : int
-        Measurements set aside as failed fits.
+    set_aside : ndarray of bool, one per epoch
+        The measurements set aside as failed fits.
     """
     ok = np.isfinite(flux) & np.isfinite(rms)
+    set_aside = np.zeros(flux.size, bool)
+    epochs = np.flatnonzero(ok)
     flux, rms, band = flux[ok], rms[ok], band[ok]
-    chi2_stat, dof, n_clipped = 0.0, 0, 0
+    chi2_stat, dof = 0.0, 0
     for label in np.unique(band):
         in_band = band == label
         f = flux[in_band]
@@ -469,16 +478,16 @@ def variability_significance(flux, rms, band, k, frac_flux_sys, min_epochs_per_b
         z = (f - np.median(f)) / err
         spread = max(1.4826 * np.median(np.abs(z - np.median(z))), 1.0)
         good = np.abs(z - np.median(z)) <= VARIABILITY_CLIP * spread
-        n_clipped += int((~good).sum())
+        set_aside[epochs[in_band][~good]] = True
         if good.sum() < min_epochs_per_band:
             continue
         f, err = f[good], err[good]
         chi2_stat += np.sum((f - np.median(f)) ** 2 / err ** 2)
         dof += int(good.sum()) - 1
     if dof <= 0:
-        return np.nan, n_clipped
+        return np.nan, set_aside
     p_value = np.clip(chi2.sf(chi2_stat, dof), 1e-10, 1 - 1e-10)
-    return norm.isf(p_value), n_clipped
+    return norm.isf(p_value), set_aside
 
 
 def peak_noise_factor(catalog, candidates, snr_range=PEAK_NOISE_SNR, min_detections=PEAK_NOISE_MIN_DETECTIONS):
@@ -607,10 +616,10 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
         The measured peak noise (see peak_noise_factor).
     keep : ndarray of bool, shape (n_sources,)
         Which input rows were kept.
-    variable : ndarray of bool, shape (n_sources,)
-        The rows that passed every test but variability: clearly detected, compact, single variable sources.
-    significance : ndarray, shape (n_sources,)
-        Variability significance (sigma), NaN where not tested.
+    variability : dict
+        variable, (n_sources,) bool: the rows that passed every test but variability (clearly detected, compact,
+        single variable sources); significance, (n_sources,): in sigma, NaN where not tested; set_aside,
+        (n_sources, n_epochs) bool: detections the test set aside as failed fits.
     """
     n_sources, n_epochs, _ = catalog.shape
     with np.errstate(all='ignore'):
@@ -650,7 +659,7 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
     if np.isfinite(size).any():
         # AstKAT finder: each source's median size test over its epochs, against each epoch's beam_shape beam,
         # clipped on the high side only, relative to the population (size_clip)
-        n_sigma = float(thresholds.get('size_clip_sigma', 3.0))
+        n_sigma = float(thresholds.get('size_clip_sigma', 5.0))
         with np.errstate(all='ignore'):
             metric = np.log(np.maximum(bn.nanmedian(size, axis=1), SIZE_CHI2_FLOOR))
         compact, centre, spread = size_clip(metric, keep & np.isfinite(metric), n_sigma)
@@ -688,12 +697,12 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
             f"{int((band == 0).sum())} of {n_epochs} epochs")
     k = peak_noise_factor(catalog[:, band == 0], keep)
     significance = np.full(n_sources, np.nan)
-    clipped = 0
+    set_aside = np.zeros(catalog.shape[:2], bool)
     for i in np.nonzero(keep)[0]:
-        significance[i], n = variability_significance(catalog[i, :, FLUX], catalog[i, :, RMS], band, k,
-                                                   float(thresholds['frac_flux_sys']),
-                                                   float(thresholds['min_epochs_per_freq_group']))
-        clipped += n
+        significance[i], set_aside[i] = variability_significance(
+            catalog[i, :, FLUX], catalog[i, :, RMS], band, k, float(thresholds['frac_flux_sys']),
+            float(thresholds['min_epochs_per_freq_group']))
+    clipped = int(set_aside.sum())
     threshold = float(thresholds['variability_threshold'])
     untested = int((keep & np.isnan(significance)).sum())
     variable = remove(f"Variability (< {threshold:g} sigma)", ~(significance >= threshold))
@@ -711,7 +720,7 @@ def select_sources(catalog, thresholds, tolerance, radius, beam_shape='header'):
         msg(f"  {label:<34}" + "".join(f"{c:>10}" if c else f"{'.':>10}" for c in counts))
     for note in notes:
         msg(f"  {note}")
-    return catalog[keep], k, keep, variable, significance
+    return catalog[keep], k, keep, {'variable': variable, 'significance': significance, 'set_aside': set_aside}
 
 
 def drop_sparse_epochs(catalog, config):
@@ -743,35 +752,64 @@ def epoch_date(epoch_file, project_name):
     return epoch_file.stem[len('filtered_catalog_'):-len(f'_{project_name}')]
 
 
-def write_variable_sources(catalog, variable, significance, ref_pos, epoch_files, project_name):
-    """
-    Write the variable sources (select_sources) and their light curves as CSV.
-
-    catalog and epoch_files are the full match, before sources or epochs were removed, so every epoch keeps its
-    place; ref_pos (n_sources, 2) are the reference positions (deg) the match used.
-    """
-    rows = np.flatnonzero(variable)
-    sources_file = RESULTS_DIR / f"variable_sources_{project_name}.csv"
-    curves_file = RESULTS_DIR / f"variable_lightcurves_{project_name}.csv"
-    dates = [epoch_date(f, project_name) for f in epoch_files]
-    with open(sources_file, 'w', newline='') as f_sources, open(curves_file, 'w', newline='') as f_curves:
-        sources, curves = csv.writer(f_sources), csv.writer(f_curves)
-        sources.writerow(['source', 'ra_deg', 'dec_deg', 'n_detections', 'median_peak_Jy', 'median_snr',
-                          'significance_sigma'])
-        curves.writerow(['source', 'epoch', 'date_obs', 'freq_Hz', 'peak_Jy', 'rms_Jy', 's_code'])
+def write_light_curves(path, catalog, rows, dates, set_aside):
+    """Write rows' light curves as CSV: one line per source and epoch, NaN where not detected."""
+    with open(path, 'w', newline='') as f:
+        curves = csv.writer(f)
+        curves.writerow(['source', 'epoch', 'date_obs', 'freq_Hz', 'peak_Jy', 'rms_Jy', 's_code', 'set_aside'])
         for source, row in enumerate(rows):
-            detected = np.isfinite(catalog[row, :, FLUX])
-            sources.writerow([source, f"{ref_pos[row, 0]:.7f}", f"{ref_pos[row, 1]:.7f}", int(detected.sum()),
-                              f"{np.median(catalog[row, detected, FLUX]):.6e}",
-                              f"{np.median(catalog[row, detected, SNR]):.2f}", f"{significance[row]:.2f}"])
             for e, date in enumerate(dates):
                 values = catalog[row, e]
                 code = values[column_index('s_code')]
                 curves.writerow([source, e, date, f"{values[column_index('freq_Hz')]:.6e}",
                                  f"{values[FLUX]:.6e}", f"{values[RMS]:.6e}",
-                                 S_CODES[int(code)] if np.isfinite(code) and int(code) < len(S_CODES) else 'nan'])
+                                 S_CODES[int(code)] if np.isfinite(code) and int(code) < len(S_CODES) else 'nan',
+                                 int(set_aside[row, e])])
+
+
+def write_variable_sources(catalog, variability, ref_pos, epoch_files, project_name, k=1.0, frac_flux_sys=0.0):
+    """
+    Write the variable sources and the sources with detections set aside as failed fits (select_sources'
+    variability), their light curves as CSV and as plots.
+
+    catalog and epoch_files are the full match, before sources or epochs were removed, so every epoch keeps its
+    place; ref_pos (n_sources, 2) are the reference positions (deg) the match used. The plots' error bars are the
+    variability test's, max(k rms, frac_flux_sys median), with the median over all bands; set-aside detections
+    are marked. Sources that are both variable and have detections set aside are listed as variable only.
+    """
+    variable, significance, set_aside = (variability[key] for key in ('variable', 'significance', 'set_aside'))
+    rows = np.flatnonzero(variable)
+    clipped_rows = np.flatnonzero(set_aside.any(axis=1) & ~variable)
+    dates = [epoch_date(f, project_name) for f in epoch_files]
+
+    sources_file = RESULTS_DIR / f"variable_sources_{project_name}.csv"
+    with open(sources_file, 'w', newline='') as f:
+        sources = csv.writer(f)
+        sources.writerow(['source', 'ra_deg', 'dec_deg', 'n_detections', 'median_peak_Jy', 'median_snr',
+                          'significance_sigma', 'n_set_aside'])
+        for source, row in enumerate(rows):
+            detected = np.isfinite(catalog[row, :, FLUX])
+            sources.writerow([source, f"{ref_pos[row, 0]:.7f}", f"{ref_pos[row, 1]:.7f}", int(detected.sum()),
+                              f"{np.median(catalog[row, detected, FLUX]):.6e}",
+                              f"{np.median(catalog[row, detected, SNR]):.2f}", f"{significance[row]:.2f}",
+                              int(set_aside[row].sum())])
+    curves_file = RESULTS_DIR / f"variable_lightcurves_{project_name}.csv"
+    write_light_curves(curves_file, catalog, rows, dates, set_aside)
+    clipped_file = RESULTS_DIR / f"set_aside_lightcurves_{project_name}.csv"
+    write_light_curves(clipped_file, catalog, clipped_rows, dates, set_aside)
+
+    for prefix, chosen in (('variable', rows), ('set_aside', clipped_rows)):
+        for source, row in enumerate(chosen):
+            peak, rms = catalog[row, :, FLUX], catalog[row, :, RMS]
+            systematic = frac_flux_sys * abs(np.nanmedian(peak))
+            variable_lightcurve_figure(f"{prefix}_{source:03d}", ref_pos[row, 0], ref_pos[row, 1], dates, peak,
+                                       np.maximum(k * rms, systematic), systematic, significance[row],
+                                       set_aside[row])
     msg(f"Variable sources (compact, single, failed only variability): {len(rows)}, saved {sources_file} and "
         f"{curves_file}")
+    msg(f"Sources with detections set aside as failed fits: {len(clipped_rows)}, saved {clipped_file}")
+    if len(rows) or len(clipped_rows):
+        msg("Light curves of both in plots/variables/ (variable_*, set_aside_*)")
 
 
 # ============================================================================
@@ -814,11 +852,12 @@ def main():
 
     # Keep sources detected often enough and with steady flux, as variable sources make poor references.
     matched = catalog
-    catalog, k, keep, variable, significance = select_sources(
+    catalog, k, keep, variability = select_sources(
         catalog, config['THRESHOLDS'], float(config['MCMC']['frequency_match_tolerance']),
         float(config['MCMC']['max_phase_offset_deg']), (config.get('FINDER') or {}).get('beam_shape', 'header'))
 
-    write_variable_sources(matched, variable, significance, ref_pos, epoch_files, project_name)
+    write_variable_sources(matched, variability, ref_pos, epoch_files, project_name, k,
+                           float(config['THRESHOLDS']['frac_flux_sys']))
 
     # Epochs with too few sources cannot constrain their own translation in the fit.
     catalog = drop_sparse_epochs(catalog, config)

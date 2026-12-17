@@ -159,7 +159,7 @@ def create_project_config(name, deep_image, stack_image, image_dir, rms=False,
             'flux_threshold': 0.5,                 # point-like if the median |total flux / peak flux - 1| is below this
             'size_threshold': 0.5,                 # ... and the median |size / beam - 1| on both axes is below this
                                                     # ... (PyBDSF catalogues; the AstKAT finder's use size_clip_sigma)
-            'size_clip_sigma': 3.0,                 # AstKAT finder: sources whose median size chi2 lies this many
+            'size_clip_sigma': 5.0,                 # AstKAT finder: sources whose median size chi2 lies this many
                                                     # ... robust sigma above the population's (in log) are dropped
             'single_fraction': 0.25,                 # least fraction of a source's detections with PyBDSF S_Code S
             'ambiguous_fraction': 0.1,              # most epochs (as a share of those with a match) a source may be

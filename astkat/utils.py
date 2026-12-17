@@ -149,7 +149,7 @@ def _get_log_file():
     """
     Per-run log file under logs/, named after the script and its start time.
 
-    For example logs/matching_20260907_153312.log. Returns None when no log
+    For example logs/match_20260907_153312.log. Returns None when no log
     file can be opened (e.g. a read-only filesystem), in which case messages
     go to stdout only.
     """
@@ -158,7 +158,8 @@ def _get_log_file():
         try:
             log_dir = Path('logs')
             log_dir.mkdir(exist_ok=True)
-            script_name = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else 'astkat'
+            # cli.py sets argv[0] to "astkat <command>" for argparse; the log is named after the command alone
+            script_name = Path(sys.argv[0]).stem.split()[-1] if sys.argv and sys.argv[0].strip() else 'astkat'
             log_path = log_dir / f"{script_name}_{time.strftime('%Y%m%d_%H%M%S')}.log"
             _log_file_handle = open(log_path, 'a')
         except Exception:
