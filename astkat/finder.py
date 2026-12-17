@@ -616,9 +616,15 @@ def extract_image(image_path, output_file, snr_threshold, options=None, rms=None
         if zoom_radius_deg is not None:
             cx, cy = wcs.wcs.crpix - 1.0
             circle = (cx, cy, zoom_radius_deg * 3600.0 / pixel_scale, f"Joint fit region, {zoom_radius_deg:g} deg")
+        # The brightest fitted component, marked and labelled on the figures
+        fitted = np.flatnonzero((catalogue['status'] != 'flagged') & np.isfinite(catalogue['snr']))
+        top = fitted[np.argmax(catalogue['snr'][fitted])] if fitted.size else None
+        brightest = None if top is None else (catalogue['x'][top], catalogue['y'][top], catalogue['snr'][top])
         paths = finder_field_figure(f"extraction/{Path(image_path).stem}", maps['snr'], maps['labels'],
-                                    catalogue['island'], catalogue['status'], snr_threshold, circle)
-        log("Field figures: " + ", ".join(str(p) for p in paths))
+                                    catalogue['island'], catalogue['status'], snr_threshold, circle, brightest)
+        log("Field figures:")
+        for path in paths:
+            log(f"  {path}")
     status = catalogue['status']
     log(f"{n} components written ({int(np.sum(status == 'single'))} alone in their island, "
         f"{int(np.sum(status == 'blend'))} fitted jointly), {int(np.sum(status == 'flagged'))} in extended islands "

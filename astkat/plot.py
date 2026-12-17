@@ -1713,7 +1713,7 @@ def block_max(image, factor):
     return image[:ny, :nx].reshape(ny // factor, factor, nx // factor, factor).max(axis=(1, 3))
 
 
-def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle=None):
+def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle=None, brightest=None):
     """
     One image as the source finder saw it: its SNR map, and its islands painted by outcome.
 
@@ -1721,7 +1721,8 @@ def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle
     if flagged as extended (not fitted), and light grey if no component reached the detection threshold. Written
     to plots/{stem}.png, reduced by block maximum to FIELD_PIXELS. With circle, (x, y, radius, label) in pixels,
     the circle is drawn and, when smaller than the image, a zoom on it is written to plots/{stem}_zoom.png, reduced
-    only beyond ZOOM_PIXELS and sized to one image pixel per figure pixel.
+    only beyond ZOOM_PIXELS and sized to one image pixel per figure pixel. With brightest, (x, y, snr) of the
+    highest-SNR fitted component, it is ringed on both panels and its SNR and position given in the legend.
 
     Returns
     -------
@@ -1742,6 +1743,10 @@ def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle
                for _, label, colour in FIELD_PAINT]
     if circle is not None:
         handles.append(Line2D([], [], color=HIGHLIGHT_COLOUR, ls='--', label=circle[3]))
+    if brightest is not None:
+        bx, by, bsnr = brightest
+        handles.append(Line2D([], [], color=HIGHLIGHT_COLOUR, marker='o', mfc='none', ls='none',
+                              label=f"Max SNR {bsnr:.0f} at ({bx:.0f}, {by:.0f})"))
 
     def draw(view, pixels, name):
         x0, x1, y0, y1 = view
@@ -1762,12 +1767,14 @@ def finder_field_figure(stem, snr, labels, island, status, snr_threshold, circle
         for ax in axes:
             if circle is not None:
                 ax.add_patch(Circle(circle[:2], circle[2], fill=False, ec=HIGHLIGHT_COLOUR, lw=0.8, ls='--'))
+            if brightest is not None:
+                ax.plot(bx, by, 'o', ms=12, mfc='none', mec=HIGHLIGHT_COLOUR, mew=1.2)
             ax.set_xlim(extent[0], extent[1])
             ax.set_ylim(extent[2], extent[3])
             ax.set_xlabel('x (pixels)')
         axes[1].set_yticklabels([])
         axes[0].set_ylabel('y (pixels)')
-        fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, 0.92), ncol=len(handles))
+        fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(0.5, 0.92), ncol=min(len(handles), 4))
         save_figure(fig, name, formats=EPOCH_FORMATS, quiet=True)
         return PLOTS_DIR / f"{name}.{EPOCH_FORMATS[0]}"
 
